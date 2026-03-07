@@ -90,8 +90,13 @@ enum ScanEvent {
     },
 }
 
+struct HostRow {
+    host: String,
+    last_ping_at: Instant,
+}
+
 struct TabState {
-    scan_results: Vec<String>,
+    scan_results: Vec<HostRow>,
     status: String,
     scanning: bool,
     scan_started_at: Option<Instant>,
@@ -222,7 +227,10 @@ impl App {
             if let Some(rx) = &tab_state.scan_rx {
                 while let Ok(evt) = rx.try_recv() {
                     match evt {
-                        ScanEvent::HostUp(host) => tab_state.scan_results.push(host),
+                        ScanEvent::HostUp(host) => tab_state.scan_results.push(HostRow {
+                            host,
+                            last_ping_at: Instant::now(),
+                        }),
                         ScanEvent::Done {
                             scanned,
                             alive,
@@ -446,6 +454,8 @@ fn run_event_loop(
 }
 
 fn draw_ui(frame: &mut Frame, app: &App) {
+    const PING_DOT_DURATION: Duration = Duration::from_millis(250);
+
     let layout = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -543,17 +553,28 @@ fn draw_ui(frame: &mut Frame, app: &App) {
         .wrap(Wrap { trim: true });
     frame.render_widget(info, body_chunks[0]);
 
-    let hosts: Vec<ListItem> = active_tab_state
+    let now = Instant::now();
+    let host_rows: Vec<Row> = active_tab_state
         .map(|state| {
             state
                 .scan_results
                 .iter()
-                .map(|host| ListItem::new(host.as_str()))
+                .map(|entry| {
+                    let dot = if now.duration_since(entry.last_ping_at) <= PING_DOT_DURATION {
+                        "."
+                    } else {
+                        " "
+                    };
+                    Row::new(vec![Cell::from(dot), Cell::from(entry.host.as_str())])
+                })
                 .collect()
         })
         .unwrap_or_default();
-    let list = List::new(hosts).block(Block::default().borders(Borders::ALL).title("Hosts Up"));
-    frame.render_widget(list, body_chunks[1]);
+    let table = Table::new(host_rows, [Constraint::Length(2), Constraint::Min(3)])
+        .header(Row::new(vec![Cell::from(""), Cell::from("Host")]))
+        .column_spacing(1)
+        .block(Block::default().borders(Borders::ALL).title("Hosts Up"));
+    frame.render_widget(table, body_chunks[1]);
 
     let footer =
         Paragraph::new("Left/Right/Tab: switch interface | Enter or s: scan | q/Esc: quit")
