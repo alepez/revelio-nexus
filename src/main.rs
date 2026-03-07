@@ -159,6 +159,9 @@ struct TabState {
     scanning: bool,
     scan_started_at: Option<Instant>,
     scan_rx: Option<Receiver<ScanEvent>>,
+    last_pinged_host: Option<String>,
+    waiting_for_ping_reply: bool,
+    last_ping_succeeded: Option<bool>,
 }
 
 struct App {
@@ -218,6 +221,9 @@ impl App {
                     scanning: false,
                     scan_started_at: None,
                     scan_rx: None,
+                    last_pinged_host: None,
+                    waiting_for_ping_reply: false,
+                    last_ping_succeeded: None,
                 }
             })
             .collect();
@@ -381,6 +387,8 @@ impl App {
                 }
 
                 host.last_ping_at = Some(now);
+                tab_state.last_pinged_host = Some(host.ip.clone());
+                tab_state.waiting_for_ping_reply = true;
                 let tx = self.host_ping_tx.clone();
                 let ip = host.ip.clone();
                 thread::spawn(move || {
@@ -410,6 +418,14 @@ impl App {
             let Some(host) = tab_state.scan_results.iter_mut().find(|row| row.ip == ip) else {
                 continue;
             };
+            if tab_state
+                .last_pinged_host
+                .as_ref()
+                .is_some_and(|last_host| last_host == &ip)
+            {
+                tab_state.waiting_for_ping_reply = false;
+                tab_state.last_ping_succeeded = Some(success);
+            }
             if success {
                 host.last_ping_success_at = Some(Instant::now());
                 host.last_seen_at = SystemTime::now();
@@ -728,6 +744,10 @@ fn draw_ui(frame: &mut Frame, app: &App) {
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(4), Constraint::Min(3)])
         .split(layout[2]);
+    let info_chunks = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(75), Constraint::Percentage(25)])
+        .split(body_chunks[0]);
 
     let status_text = active_tab_state
         .map(|state| state.status.as_str())
@@ -758,7 +778,26 @@ fn draw_ui(frame: &mut Frame, app: &App) {
     let info = Paragraph::new(info_lines)
         .block(Block::default().borders(Borders::ALL).title("Current"))
         .wrap(Wrap { trim: true });
-    frame.render_widget(info, body_chunks[0]);
+    frame.render_widget(info, info_chunks[0]);
+
+    let ping_block = if let Some(state) = active_tab_state {
+        let host = state.last_pinged_host.as_deref().unwrap_or("-");
+        let style = if state.waiting_for_ping_reply {
+            Style::default().fg(Color::White)
+        } else if state.last_ping_succeeded.is_some_and(|ok| ok) {
+            Style::default().fg(Color::Green)
+        } else {
+            Style::default().fg(Color::Red)
+        };
+        Paragraph::new(Line::from(vec![Span::styled(host, style)]))
+            .block(Block::default().borders(Borders::ALL).title("Ping"))
+            .wrap(Wrap { trim: true })
+    } else {
+        Paragraph::new("-")
+            .block(Block::default().borders(Borders::ALL).title("Ping"))
+            .wrap(Wrap { trim: true })
+    };
+    frame.render_widget(ping_block, info_chunks[1]);
 
     let now = Instant::now();
     let now_system = SystemTime::now();
