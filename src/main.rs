@@ -44,8 +44,9 @@ struct AppConfig {
 struct InterfaceConfig {
     enabled: bool,
     label: String,
-    #[serde(with = "humantime_serde")]
-    scan_timeout: Duration,
+    #[serde(default, with = "humantime_serde::option")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scan_timeout: Option<Duration>,
     #[serde(with = "humantime_serde")]
     reping_period: Duration,
 }
@@ -103,7 +104,7 @@ impl Default for InterfaceConfig {
         Self {
             enabled: true,
             label: String::new(),
-            scan_timeout: Duration::from_secs(60),
+            scan_timeout: Some(Duration::from_secs(60)),
             reping_period: Duration::from_secs(10),
         }
     }
@@ -119,7 +120,7 @@ struct InterfaceState {
 struct Tab {
     title: String,
     interface_name: String,
-    scan_timeout: Duration,
+    scan_timeout: Option<Duration>,
     reping_period: Duration,
 }
 
@@ -163,6 +164,8 @@ struct TabState {
     scanning: bool,
     scan_started_at: Option<Instant>,
     scan_rx: Option<Receiver<ScanEvent>>,
+    scan_hosts_total: usize,
+    scan_hosts_probed: usize,
     last_pinged_host: Option<String>,
     waiting_for_ping_reply: bool,
     last_ping_succeeded: Option<bool>,
@@ -225,6 +228,8 @@ impl App {
                     scanning: false,
                     scan_started_at: None,
                     scan_rx: None,
+                    scan_hosts_total: 0,
+                    scan_hosts_probed: 0,
                     last_pinged_host: None,
                     waiting_for_ping_reply: false,
                     last_ping_succeeded: None,
@@ -306,15 +311,22 @@ impl App {
             .iter()
             .filter_map(|row| row.ip.parse::<Ipv4Addr>().ok())
             .collect();
+        let unknown_hosts_total = net.hosts().filter(|host| !known_hosts.contains(host)).count();
+        let timeout_text = tab
+            .scan_timeout
+            .map(format_duration)
+            .unwrap_or_else(|| "none".to_string());
         tab_state.status = format!(
             "Scanning {} in subnet {} (timeout {})...",
             iface.name,
             net,
-            format_duration(tab.scan_timeout)
+            timeout_text
         );
         tab_state.scanning = true;
         tab_state.scan_started_at = Some(Instant::now());
         tab_state.scan_rx = Some(rx);
+        tab_state.scan_hosts_total = unknown_hosts_total;
+        tab_state.scan_hosts_probed = 0;
 
         thread::spawn(move || {
             scan_subnet(net, &known_hosts, tab.scan_timeout, tx);
@@ -332,6 +344,9 @@ impl App {
                             tab_state.last_pinged_host = Some(ip);
                             tab_state.waiting_for_ping_reply = false;
                             tab_state.last_ping_succeeded = Some(success);
+                            if tab_state.scan_hosts_probed < tab_state.scan_hosts_total {
+                                tab_state.scan_hosts_probed += 1;
+                            }
                         }
                         ScanEvent::HostUp { ip, hostname } => {
                             if let Some(existing) =
@@ -381,6 +396,8 @@ impl App {
                 tab_state.scanning = false;
                 tab_state.scan_started_at = None;
                 tab_state.scan_rx = None;
+                tab_state.scan_hosts_total = 0;
+                tab_state.scan_hosts_probed = 0;
             }
         }
     }
@@ -549,7 +566,7 @@ fn load_or_create_config(interfaces: &[InterfaceNetwork]) -> Result<AppConfig, B
                     InterfaceConfig {
                         enabled: true,
                         label: iface.name.clone(),
-                        scan_timeout: Duration::from_secs(60),
+                        scan_timeout: Some(Duration::from_secs(60)),
                         reping_period: Duration::from_secs(10),
                     },
                 )
@@ -608,7 +625,7 @@ fn interface_state_file_name(interface_name: &str) -> String {
 fn scan_subnet(
     net: Ipv4Net,
     known_hosts: &HashSet<Ipv4Addr>,
-    scan_timeout: Duration,
+    scan_timeout: Option<Duration>,
     tx: Sender<ScanEvent>,
 ) {
     let start = Instant::now();
@@ -617,7 +634,9 @@ fn scan_subnet(
     let mut timed_out = false;
 
     for host in net.hosts() {
-        if start.elapsed() >= scan_timeout {
+        if let Some(timeout) = scan_timeout
+            && start.elapsed() >= timeout
+        {
             timed_out = true;
             break;
         }
@@ -735,31 +754,48 @@ fn draw_ui(frame: &mut Frame, app: &App) {
     let active_tab = app.current_tab();
     let is_scanning = active_tab_state.is_some_and(|state| state.scanning);
     if is_scanning {
-        let (ratio, remaining) = if let (Some(state), Some(tab)) = (active_tab_state, active_tab) {
-            if let Some(started_at) = state.scan_started_at {
-                let elapsed = started_at.elapsed().min(tab.scan_timeout);
-                let total_secs = tab.scan_timeout.as_secs_f64();
-                let ratio = if total_secs == 0.0 {
+        let (ratio, label) = if let (Some(state), Some(tab)) = (active_tab_state, active_tab) {
+            if let Some(timeout) = tab.scan_timeout {
+                if let Some(started_at) = state.scan_started_at {
+                    let elapsed = started_at.elapsed().min(timeout);
+                    let total_secs = timeout.as_secs_f64();
+                    let ratio = if total_secs == 0.0 {
+                        1.0
+                    } else {
+                        (elapsed.as_secs_f64() / total_secs).clamp(0.0, 1.0)
+                    };
+                    (
+                        ratio,
+                        format!(
+                            "[ Scanning... ] {} left",
+                            format_duration(timeout.saturating_sub(elapsed))
+                        ),
+                    )
+                } else {
+                    (
+                        0.0,
+                        format!("[ Scanning... ] {} left", format_duration(timeout)),
+                    )
+                }
+            } else {
+                let total = state.scan_hosts_total;
+                let probed = state.scan_hosts_probed.min(total);
+                let ratio = if total == 0 {
                     1.0
                 } else {
-                    (elapsed.as_secs_f64() / total_secs).clamp(0.0, 1.0)
+                    (probed as f64 / total as f64).clamp(0.0, 1.0)
                 };
-                (ratio, tab.scan_timeout.saturating_sub(elapsed))
-            } else {
-                (0.0, tab.scan_timeout)
+                (ratio, format!("[ Scanning... ] {probed}/{total} hosts probed"))
             }
         } else {
-            (0.0, Duration::from_secs(0))
+            (0.0, "[ Scanning... ]".to_string())
         };
 
         let gauge = Gauge::default()
             .block(Block::default().borders(Borders::ALL).title("Actions"))
             .gauge_style(Style::default().fg(Color::Yellow))
             .ratio(ratio)
-            .label(format!(
-                "[ Scanning... ] {} left",
-                format_duration(remaining)
-            ));
+            .label(label);
         frame.render_widget(gauge, layout[1]);
     } else {
         let top_bar = Paragraph::new(Line::from(vec![Span::styled(
