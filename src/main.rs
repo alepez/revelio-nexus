@@ -47,6 +47,8 @@ struct InterfaceConfig {
     #[serde(default, with = "humantime_serde::option")]
     #[serde(skip_serializing_if = "Option::is_none")]
     scan_timeout: Option<Duration>,
+    #[serde(default = "default_ping_timeout", with = "humantime_serde")]
+    ping_timeout: Duration,
     #[serde(with = "humantime_serde")]
     reping_period: Duration,
 }
@@ -105,6 +107,7 @@ impl Default for InterfaceConfig {
             enabled: true,
             label: String::new(),
             scan_timeout: Some(Duration::from_secs(60)),
+            ping_timeout: default_ping_timeout(),
             reping_period: Duration::from_secs(10),
         }
     }
@@ -121,6 +124,7 @@ struct Tab {
     title: String,
     interface_name: String,
     scan_timeout: Option<Duration>,
+    ping_timeout: Duration,
     reping_period: Duration,
 }
 
@@ -311,16 +315,17 @@ impl App {
             .iter()
             .filter_map(|row| row.ip.parse::<Ipv4Addr>().ok())
             .collect();
-        let unknown_hosts_total = net.hosts().filter(|host| !known_hosts.contains(host)).count();
+        let unknown_hosts_total = net
+            .hosts()
+            .filter(|host| !known_hosts.contains(host))
+            .count();
         let timeout_text = tab
             .scan_timeout
             .map(format_duration)
             .unwrap_or_else(|| "none".to_string());
         tab_state.status = format!(
             "Scanning {} in subnet {} (timeout {})...",
-            iface.name,
-            net,
-            timeout_text
+            iface.name, net, timeout_text
         );
         tab_state.scanning = true;
         tab_state.scan_started_at = Some(Instant::now());
@@ -329,7 +334,7 @@ impl App {
         tab_state.scan_hosts_probed = 0;
 
         thread::spawn(move || {
-            scan_subnet(net, &known_hosts, tab.scan_timeout, tx);
+            scan_subnet(net, &known_hosts, tab.scan_timeout, tab.ping_timeout, tx);
         });
     }
 
@@ -425,10 +430,11 @@ impl App {
                 tab_state.waiting_for_ping_reply = true;
                 let tx = self.host_ping_tx.clone();
                 let ip = host.ip.clone();
+                let ping_timeout = tab.ping_timeout;
                 thread::spawn(move || {
                     let success = ip
                         .parse::<Ipv4Addr>()
-                        .is_ok_and(ping_host);
+                        .is_ok_and(|parsed_ip| ping_host(parsed_ip, ping_timeout));
                     let _ = tx.send(HostPingEvent::Result {
                         tab_index,
                         ip,
@@ -515,6 +521,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 title,
                 interface_name: iface.name.clone(),
                 scan_timeout: config.scan_timeout,
+                ping_timeout: config.ping_timeout,
                 reping_period: config.reping_period,
             })
         })
@@ -567,6 +574,7 @@ fn load_or_create_config(interfaces: &[InterfaceNetwork]) -> Result<AppConfig, B
                         enabled: true,
                         label: iface.name.clone(),
                         scan_timeout: Some(Duration::from_secs(60)),
+                        ping_timeout: default_ping_timeout(),
                         reping_period: Duration::from_secs(10),
                     },
                 )
@@ -626,6 +634,7 @@ fn scan_subnet(
     net: Ipv4Net,
     known_hosts: &HashSet<Ipv4Addr>,
     scan_timeout: Option<Duration>,
+    ping_timeout: Duration,
     tx: Sender<ScanEvent>,
 ) {
     let start = Instant::now();
@@ -644,7 +653,7 @@ fn scan_subnet(
             continue;
         }
         scanned += 1;
-        let success = ping_host(host);
+        let success = ping_host(host, ping_timeout);
         let _ = tx.send(ScanEvent::HostPinged {
             ip: host.to_string(),
             success,
@@ -666,10 +675,14 @@ fn scan_subnet(
     });
 }
 
-fn ping_host(ip: Ipv4Addr) -> bool {
+fn ping_host(ip: Ipv4Addr, timeout: Duration) -> bool {
     let mut pinger = ping::new(IpAddr::V4(ip));
-    pinger.timeout(Duration::from_secs(1));
+    pinger.timeout(timeout);
     pinger.send().is_ok()
+}
+
+fn default_ping_timeout() -> Duration {
+    Duration::from_millis(100)
 }
 
 fn resolve_hostname(ip: Ipv4Addr) -> String {
@@ -785,7 +798,10 @@ fn draw_ui(frame: &mut Frame, app: &App) {
                 } else {
                     (probed as f64 / total as f64).clamp(0.0, 1.0)
                 };
-                (ratio, format!("[ Scanning... ] {probed}/{total} hosts probed"))
+                (
+                    ratio,
+                    format!("[ Scanning... ] {probed}/{total} hosts probed"),
+                )
             }
         } else {
             (0.0, "[ Scanning... ]".to_string())
@@ -876,9 +892,10 @@ fn draw_ui(frame: &mut Frame, app: &App) {
                 .scan_results
                 .iter()
                 .map(|entry| {
-                    let ping_indicator = if entry.last_ping_success_at.is_some_and(|pinged| {
-                        now.duration_since(pinged) <= (reping_period * 2)
-                    }) {
+                    let ping_indicator = if entry
+                        .last_ping_success_at
+                        .is_some_and(|pinged| now.duration_since(pinged) <= (reping_period * 2))
+                    {
                         Cell::from(Span::styled("●", Style::default().fg(Color::Green)))
                     } else {
                         Cell::from(Span::styled("●", Style::default().fg(Color::Red)))
@@ -898,7 +915,10 @@ fn draw_ui(frame: &mut Frame, app: &App) {
                         Cell::from(entry.ip.as_str()),
                         Cell::from(entry.hostname.as_str()),
                         if entry.first_seen_at > app.started_at {
-                            Cell::from(Span::styled(first_seen_ago, Style::default().fg(Color::Green)))
+                            Cell::from(Span::styled(
+                                first_seen_ago,
+                                Style::default().fg(Color::Green),
+                            ))
                         } else {
                             Cell::from(first_seen_ago)
                         },
