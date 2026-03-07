@@ -297,6 +297,11 @@ impl App {
         };
 
         let (tx, rx) = mpsc::channel();
+        let known_hosts: HashSet<Ipv4Addr> = tab_state
+            .scan_results
+            .iter()
+            .filter_map(|row| row.ip.parse::<Ipv4Addr>().ok())
+            .collect();
         tab_state.status = format!(
             "Scanning {} in subnet {} (timeout {})...",
             iface.name,
@@ -308,7 +313,7 @@ impl App {
         tab_state.scan_rx = Some(rx);
 
         thread::spawn(move || {
-            scan_subnet(net, tab.scan_timeout, tx);
+            scan_subnet(net, &known_hosts, tab.scan_timeout, tx);
         });
     }
 
@@ -374,6 +379,9 @@ impl App {
     fn schedule_host_repings(&mut self) {
         let now = Instant::now();
         for (tab_index, tab_state) in self.tab_states.iter_mut().enumerate() {
+            if tab_state.scanning {
+                continue;
+            }
             let Some(tab) = self.tabs.get(tab_index) else {
                 continue;
             };
@@ -588,7 +596,12 @@ fn interface_state_file_name(interface_name: &str) -> String {
     format!("{sanitized}.toml")
 }
 
-fn scan_subnet(net: Ipv4Net, scan_timeout: Duration, tx: Sender<ScanEvent>) {
+fn scan_subnet(
+    net: Ipv4Net,
+    known_hosts: &HashSet<Ipv4Addr>,
+    scan_timeout: Duration,
+    tx: Sender<ScanEvent>,
+) {
     let start = Instant::now();
     let mut scanned = 0usize;
     let mut alive = 0usize;
@@ -598,6 +611,9 @@ fn scan_subnet(net: Ipv4Net, scan_timeout: Duration, tx: Sender<ScanEvent>) {
         if start.elapsed() >= scan_timeout {
             timed_out = true;
             break;
+        }
+        if known_hosts.contains(&host) {
+            continue;
         }
         scanned += 1;
         if ping_host(host) {
