@@ -168,6 +168,7 @@ struct App {
     tab_states: Vec<TabState>,
     host_ping_tx: Sender<HostPingEvent>,
     host_ping_rx: Receiver<HostPingEvent>,
+    started_at: SystemTime,
 }
 
 impl App {
@@ -228,6 +229,7 @@ impl App {
             tab_states,
             host_ping_tx,
             host_ping_rx,
+            started_at: SystemTime::now(),
         }
     }
 
@@ -790,7 +792,11 @@ fn draw_ui(frame: &mut Frame, app: &App) {
                         ping_indicator,
                         Cell::from(entry.ip.as_str()),
                         Cell::from(entry.hostname.as_str()),
-                        Cell::from(first_seen_ago),
+                        if entry.first_seen_at > app.started_at {
+                            Cell::from(Span::styled(first_seen_ago, Style::default().fg(Color::Green)))
+                        } else {
+                            Cell::from(first_seen_ago)
+                        },
                         Cell::from(last_seen_ago),
                     ])
                 })
