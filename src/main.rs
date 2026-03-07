@@ -43,25 +43,20 @@ struct InterfacesConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 struct InterfaceConfig {
-    #[serde(default = "default_enabled")]
     enabled: bool,
-    #[serde(default)]
     label: String,
-    #[serde(
-        default = "default_scan_timeout",
-        serialize_with = "serialize_duration",
-        deserialize_with = "deserialize_duration"
-    )]
+    #[serde(with = "humantime_serde")]
     scan_timeout: Duration,
 }
 
 impl Default for InterfaceConfig {
     fn default() -> Self {
         Self {
-            enabled: default_enabled(),
+            enabled: true,
             label: String::new(),
-            scan_timeout: default_scan_timeout(),
+            scan_timeout: Duration::from_secs(60),
         }
     }
 }
@@ -83,29 +78,6 @@ struct Tab {
     title: String,
     interface_name: String,
     scan_timeout: Duration,
-}
-
-fn default_enabled() -> bool {
-    true
-}
-
-fn default_scan_timeout() -> Duration {
-    Duration::from_secs(1)
-}
-
-fn serialize_duration<S>(duration: &Duration, serializer: S) -> Result<S::Ok, S::Error>
-where
-    S: serde::Serializer,
-{
-    serializer.serialize_str(&humantime::format_duration(*duration).to_string())
-}
-
-fn deserialize_duration<'de, D>(deserializer: D) -> Result<Duration, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let raw = String::deserialize(deserializer)?;
-    humantime::parse_duration(&raw).map_err(serde::de::Error::custom)
 }
 
 enum ScanEvent {
@@ -145,7 +117,10 @@ impl App {
                 let status = if networks_by_name.contains_key(&tab.interface_name) {
                     "Press Enter or s to scan this interface.".to_string()
                 } else {
-                    format!("Interface '{}' is not currently available.", tab.interface_name)
+                    format!(
+                        "Interface '{}' is not currently available.",
+                        tab.interface_name
+                    )
                 };
                 TabState {
                     scan_results: Vec::new(),
@@ -209,7 +184,10 @@ impl App {
         }
 
         let Some(iface) = self.networks_by_name.get(&tab.interface_name).cloned() else {
-            tab_state.status = format!("Interface '{}' is not currently available.", tab.interface_name);
+            tab_state.status = format!(
+                "Interface '{}' is not currently available.",
+                tab.interface_name
+            );
             return;
         };
 
@@ -344,7 +322,7 @@ fn load_or_create_config(interfaces: &[InterfaceNetwork]) -> Result<AppConfig, B
                         let cfg = InterfaceConfig {
                             enabled: enabled_set.contains(iface.name.as_str()),
                             label: iface.name.clone(),
-                            scan_timeout: default_scan_timeout(),
+                            scan_timeout: Duration::from_secs(60),
                         };
                         (iface.name.clone(), cfg)
                     })
@@ -367,7 +345,7 @@ fn load_or_create_config(interfaces: &[InterfaceNetwork]) -> Result<AppConfig, B
                         InterfaceConfig {
                             enabled: true,
                             label: iface.name.clone(),
-                            scan_timeout: default_scan_timeout(),
+                            scan_timeout: Duration::from_secs(60),
                         },
                     )
                 })
@@ -552,7 +530,8 @@ fn draw_ui(frame: &mut Frame, app: &App) {
     let list = List::new(hosts).block(Block::default().borders(Borders::ALL).title("Hosts Up"));
     frame.render_widget(list, body_chunks[1]);
 
-    let footer = Paragraph::new("Left/Right/Tab: switch interface | Enter or s: scan | q/Esc: quit")
-        .style(Style::default().fg(Color::DarkGray));
+    let footer =
+        Paragraph::new("Left/Right/Tab: switch interface | Enter or s: scan | q/Esc: quit")
+            .style(Style::default().fg(Color::DarkGray));
     frame.render_widget(footer, layout[3]);
 }
