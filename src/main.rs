@@ -826,6 +826,12 @@ fn draw_ui(frame: &mut Frame, app: &App) {
 
 // use humantime, but only with seconds resolution
 fn format_duration(duration: Duration) -> String {
-    let seconds_only = Duration::from_secs(duration.as_secs());
-    humantime::format_duration(seconds_only).to_string()
+    let total_seconds = duration.as_secs();
+    let formatted_duration = if total_seconds > 10 * 60 {
+        // For longer durations, drop second-level precision.
+        Duration::from_secs((total_seconds / 60) * 60)
+    } else {
+        Duration::from_secs(total_seconds)
+    };
+    humantime::format_duration(formatted_duration).to_string()
 }
