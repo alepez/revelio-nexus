@@ -20,7 +20,7 @@ use if_addrs::{IfAddr, get_if_addrs};
 use ipnet::Ipv4Net;
 use ratatui::prelude::*;
 use ratatui::widgets::*;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use xdg::BaseDirectories;
 
 const APP_PREFIX: &str = "revelio-nexus";
@@ -55,12 +55,52 @@ struct InterfaceConfig {
     scan_timeout: Duration,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 struct KnownHost {
     address: String,
     hostname: String,
     #[serde(with = "humantime_serde")]
-    timestamp: SystemTime,
+    first_seen_at: SystemTime,
+    #[serde(with = "humantime_serde")]
+    last_seen_at: SystemTime,
+}
+
+#[derive(Debug, Deserialize)]
+struct KnownHostCompat {
+    address: String,
+    hostname: String,
+    #[serde(default, with = "humantime_serde::option")]
+    first_seen_at: Option<SystemTime>,
+    #[serde(default, with = "humantime_serde::option")]
+    last_seen_at: Option<SystemTime>,
+    #[serde(default, with = "humantime_serde::option")]
+    timestamp: Option<SystemTime>,
+}
+
+impl<'de> Deserialize<'de> for KnownHost {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let compat = KnownHostCompat::deserialize(deserializer)?;
+        let fallback = SystemTime::now();
+        let first_seen_at = compat
+            .first_seen_at
+            .or(compat.timestamp)
+            .or(compat.last_seen_at)
+            .unwrap_or(fallback);
+        let last_seen_at = compat
+            .last_seen_at
+            .or(compat.timestamp)
+            .unwrap_or(first_seen_at);
+
+        Ok(Self {
+            address: compat.address,
+            hostname: compat.hostname,
+            first_seen_at,
+            last_seen_at,
+        })
+    }
 }
 
 impl Default for InterfaceConfig {
@@ -99,7 +139,8 @@ enum ScanEvent {
 struct HostRow {
     ip: String,
     hostname: String,
-    seen_at: SystemTime,
+    first_seen_at: SystemTime,
+    last_seen_at: SystemTime,
     last_ping_at: Option<Instant>,
 }
 
@@ -149,7 +190,8 @@ impl App {
                             .map(|host| HostRow {
                                 ip: host.address.clone(),
                                 hostname: host.hostname.clone(),
-                                seen_at: host.timestamp,
+                                first_seen_at: host.first_seen_at,
+                                last_seen_at: host.last_seen_at,
                                 last_ping_at: None,
                             })
                             .collect()
@@ -259,13 +301,15 @@ impl App {
                                 tab_state.scan_results.iter_mut().find(|row| row.ip == ip)
                             {
                                 existing.hostname = hostname;
-                                existing.seen_at = SystemTime::now();
+                                existing.last_seen_at = SystemTime::now();
                                 existing.last_ping_at = Some(Instant::now());
                             } else {
+                                let now = SystemTime::now();
                                 tab_state.scan_results.push(HostRow {
                                     ip,
                                     hostname,
-                                    seen_at: SystemTime::now(),
+                                    first_seen_at: now,
+                                    last_seen_at: now,
                                     last_ping_at: Some(Instant::now()),
                                 });
                             }
@@ -311,7 +355,8 @@ impl App {
                     .map(|row| KnownHost {
                         address: row.ip.clone(),
                         hostname: row.hostname.clone(),
-                        timestamp: row.seen_at,
+                        first_seen_at: row.first_seen_at,
+                        last_seen_at: row.last_seen_at,
                     })
                     .collect(),
             };
@@ -676,7 +721,7 @@ fn draw_ui(frame: &mut Frame, app: &App) {
                         "{} ago",
                         format_duration(
                             now_system
-                                .duration_since(entry.seen_at)
+                                .duration_since(entry.last_seen_at)
                                 .unwrap_or(Duration::from_secs(0))
                         )
                     );
