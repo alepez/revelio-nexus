@@ -231,7 +231,7 @@ impl App {
             "Scanning {} in subnet {} (timeout {})...",
             iface.name,
             net,
-            humantime::format_duration(tab.scan_timeout)
+            format_duration(tab.scan_timeout)
         );
         tab_state.scanning = true;
         tab_state.scan_started_at = Some(Instant::now());
@@ -271,7 +271,7 @@ impl App {
                             elapsed,
                             timed_out,
                         } => {
-                            let elapsed_text = humantime::format_duration(elapsed);
+                            let elapsed_text = format_duration(elapsed);
                             if timed_out {
                                 tab_state.status = format!(
                                     "Scan timed out after {elapsed_text}: {alive} hosts up out of {scanned} checked."
@@ -570,7 +570,7 @@ fn draw_ui(frame: &mut Frame, app: &App) {
             .ratio(ratio)
             .label(format!(
                 "[ Scanning... ] {} left",
-                humantime::format_duration(remaining)
+                format_duration(remaining)
             ));
         frame.render_widget(gauge, layout[1]);
     } else {
@@ -636,7 +636,7 @@ fn draw_ui(frame: &mut Frame, app: &App) {
                     };
                     let seen_ago = format!(
                         "{} ago",
-                        humantime::format_duration(
+                        format_duration(
                             now_system
                                 .duration_since(entry.seen_at)
                                 .unwrap_or(Duration::from_secs(0))
@@ -675,4 +675,11 @@ fn draw_ui(frame: &mut Frame, app: &App) {
         Paragraph::new("Left/Right/Tab: switch interface | Enter or s: scan | q/Esc: quit")
             .style(Style::default().fg(Color::DarkGray));
     frame.render_widget(footer, layout[3]);
+}
+
+
+// use humantime, but only with seconds resolution
+fn format_duration(duration: Duration) -> String {
+    let seconds_only = Duration::from_secs(duration.as_secs());
+    humantime::format_duration(seconds_only).to_string()
 }
