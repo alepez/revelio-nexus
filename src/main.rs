@@ -47,6 +47,8 @@ struct InterfaceConfig {
     label: String,
     #[serde(with = "humantime_serde")]
     scan_timeout: Duration,
+    #[serde(with = "humantime_serde")]
+    reping_period: Duration,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -103,6 +105,7 @@ impl Default for InterfaceConfig {
             enabled: true,
             label: String::new(),
             scan_timeout: Duration::from_secs(60),
+            reping_period: Duration::from_secs(10),
         }
     }
 }
@@ -118,6 +121,7 @@ struct Tab {
     title: String,
     interface_name: String,
     scan_timeout: Duration,
+    reping_period: Duration,
 }
 
 enum ScanEvent {
@@ -133,12 +137,21 @@ enum ScanEvent {
     },
 }
 
+enum HostPingEvent {
+    Result {
+        tab_index: usize,
+        ip: String,
+        success: bool,
+    },
+}
+
 struct HostRow {
     ip: String,
     hostname: String,
     first_seen_at: SystemTime,
     last_seen_at: SystemTime,
     last_ping_at: Option<Instant>,
+    last_ping_success_at: Option<Instant>,
 }
 
 struct TabState {
@@ -154,6 +167,8 @@ struct App {
     selected_tab: usize,
     networks_by_name: HashMap<String, InterfaceNetwork>,
     tab_states: Vec<TabState>,
+    host_ping_tx: Sender<HostPingEvent>,
+    host_ping_rx: Receiver<HostPingEvent>,
 }
 
 impl App {
@@ -167,6 +182,7 @@ impl App {
             networks_by_name.insert(iface.name.clone(), iface);
         }
 
+        let (host_ping_tx, host_ping_rx) = mpsc::channel();
         let tab_states = tabs
             .iter()
             .map(|tab| {
@@ -190,6 +206,7 @@ impl App {
                                 first_seen_at: host.first_seen_at,
                                 last_seen_at: host.last_seen_at,
                                 last_ping_at: None,
+                                last_ping_success_at: None,
                             })
                             .collect()
                     })
@@ -210,6 +227,8 @@ impl App {
             selected_tab: 0,
             networks_by_name,
             tab_states,
+            host_ping_tx,
+            host_ping_rx,
         }
     }
 
@@ -299,15 +318,19 @@ impl App {
                             {
                                 existing.hostname = hostname;
                                 existing.last_seen_at = SystemTime::now();
-                                existing.last_ping_at = Some(Instant::now());
+                                let now = Instant::now();
+                                existing.last_ping_at = Some(now);
+                                existing.last_ping_success_at = Some(now);
                             } else {
                                 let now = SystemTime::now();
+                                let now_instant = Instant::now();
                                 tab_state.scan_results.push(HostRow {
                                     ip,
                                     hostname,
                                     first_seen_at: now,
                                     last_seen_at: now,
-                                    last_ping_at: Some(Instant::now()),
+                                    last_ping_at: Some(now_instant),
+                                    last_ping_success_at: Some(now_instant),
                                 });
                             }
                         }
@@ -337,6 +360,58 @@ impl App {
                 tab_state.scanning = false;
                 tab_state.scan_started_at = None;
                 tab_state.scan_rx = None;
+            }
+        }
+    }
+
+    fn schedule_host_repings(&mut self) {
+        let now = Instant::now();
+        for (tab_index, tab_state) in self.tab_states.iter_mut().enumerate() {
+            let Some(tab) = self.tabs.get(tab_index) else {
+                continue;
+            };
+            for host in &mut tab_state.scan_results {
+                let due = match host.last_ping_at {
+                    Some(last_ping) => now.duration_since(last_ping) >= tab.reping_period,
+                    None => true,
+                };
+                if !due {
+                    continue;
+                }
+
+                host.last_ping_at = Some(now);
+                let tx = self.host_ping_tx.clone();
+                let ip = host.ip.clone();
+                thread::spawn(move || {
+                    let success = ip
+                        .parse::<Ipv4Addr>()
+                        .is_ok_and(ping_host);
+                    let _ = tx.send(HostPingEvent::Result {
+                        tab_index,
+                        ip,
+                        success,
+                    });
+                });
+            }
+        }
+    }
+
+    fn process_host_ping_events(&mut self) {
+        while let Ok(evt) = self.host_ping_rx.try_recv() {
+            let HostPingEvent::Result {
+                tab_index,
+                ip,
+                success,
+            } = evt;
+            let Some(tab_state) = self.tab_states.get_mut(tab_index) else {
+                continue;
+            };
+            let Some(host) = tab_state.scan_results.iter_mut().find(|row| row.ip == ip) else {
+                continue;
+            };
+            if success {
+                host.last_ping_success_at = Some(Instant::now());
+                host.last_seen_at = SystemTime::now();
             }
         }
     }
@@ -389,6 +464,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 title,
                 interface_name: iface.name.clone(),
                 scan_timeout: config.scan_timeout,
+                reping_period: config.reping_period,
             })
         })
         .collect();
@@ -440,6 +516,7 @@ fn load_or_create_config(interfaces: &[InterfaceNetwork]) -> Result<AppConfig, B
                         enabled: true,
                         label: iface.name.clone(),
                         scan_timeout: Duration::from_secs(60),
+                        reping_period: Duration::from_secs(10),
                     },
                 )
             })
@@ -574,6 +651,8 @@ fn run_event_loop(
 ) -> Result<(), Box<dyn Error>> {
     loop {
         app.process_scan_events();
+        app.process_host_ping_events();
+        app.schedule_host_repings();
         terminal.draw(|frame| draw_ui(frame, app))?;
 
         if event::poll(Duration::from_millis(100))?
@@ -592,8 +671,6 @@ fn run_event_loop(
 }
 
 fn draw_ui(frame: &mut Frame, app: &App) {
-    const PING_DOT_DURATION: Duration = Duration::from_millis(250);
-
     let layout = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -693,19 +770,21 @@ fn draw_ui(frame: &mut Frame, app: &App) {
 
     let now = Instant::now();
     let now_system = SystemTime::now();
+    let reping_period = active_tab
+        .map(|tab| tab.reping_period)
+        .unwrap_or(Duration::from_secs(10));
     let host_rows: Vec<Row> = active_tab_state
         .map(|state| {
             state
                 .scan_results
                 .iter()
                 .map(|entry| {
-                    let dot = if entry
-                        .last_ping_at
-                        .is_some_and(|pinged| now.duration_since(pinged) <= PING_DOT_DURATION)
-                    {
-                        "."
+                    let ping_indicator = if entry.last_ping_success_at.is_some_and(|pinged| {
+                        now.duration_since(pinged) <= (reping_period * 2)
+                    }) {
+                        Cell::from(Span::styled("●", Style::default().fg(Color::Green)))
                     } else {
-                        " "
+                        Cell::from(Span::styled("●", Style::default().fg(Color::Red)))
                     };
                     let seen_ago = format_duration(
                         now_system
@@ -713,7 +792,7 @@ fn draw_ui(frame: &mut Frame, app: &App) {
                             .unwrap_or(Duration::from_secs(0)),
                     );
                     Row::new(vec![
-                        Cell::from(dot),
+                        ping_indicator,
                         Cell::from(entry.ip.as_str()),
                         Cell::from(entry.hostname.as_str()),
                         Cell::from(seen_ago),
