@@ -37,13 +37,7 @@ struct InterfaceNetwork {
 #[derive(Debug, Serialize, Deserialize, Default)]
 struct AppConfig {
     #[serde(default)]
-    interfaces: InterfacesConfig,
-}
-
-#[derive(Debug, Serialize, Deserialize, Default)]
-struct InterfacesConfig {
-    #[serde(default)]
-    list: BTreeMap<String, InterfaceConfig>,
+    interfaces: BTreeMap<String, InterfaceConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -377,7 +371,6 @@ fn main() -> Result<(), Box<dyn Error>> {
         .filter_map(|iface| {
             let config = config
                 .interfaces
-                .list
                 .get(&iface.name)
                 .cloned()
                 .unwrap_or_default();
@@ -439,21 +432,19 @@ fn load_or_create_config(interfaces: &[InterfaceNetwork]) -> Result<AppConfig, B
     }
 
     let config = AppConfig {
-        interfaces: InterfacesConfig {
-            list: interfaces
-                .iter()
-                .map(|iface| {
-                    (
-                        iface.name.clone(),
-                        InterfaceConfig {
-                            enabled: true,
-                            label: iface.name.clone(),
-                            scan_timeout: Duration::from_secs(60),
-                        },
-                    )
-                })
-                .collect(),
-        },
+        interfaces: interfaces
+            .iter()
+            .map(|iface| {
+                (
+                    iface.name.clone(),
+                    InterfaceConfig {
+                        enabled: true,
+                        label: iface.name.clone(),
+                        scan_timeout: Duration::from_secs(60),
+                    },
+                )
+            })
+            .collect(),
     };
 
     let path = xdg.place_config_file(CONFIG_FILE_NAME)?;
