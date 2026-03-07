@@ -10,6 +10,7 @@ humantime = "2.2"
 humantime-serde = "1.1"
 if-addrs = "0.13"
 ipnet = "2.11"
+ping = "0.7"
 ratatui = "0.29"
 serde = { version = "1.0", features = ["derive"] }
 toml = "0.8"

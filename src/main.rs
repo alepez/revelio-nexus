@@ -5,7 +5,6 @@ use std::io;
 use std::net::IpAddr;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
-use std::process::Command;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
@@ -601,18 +600,9 @@ fn scan_subnet(net: Ipv4Net, scan_timeout: Duration, tx: Sender<ScanEvent>) {
 }
 
 fn ping_host(ip: Ipv4Addr) -> bool {
-    match Command::new("ping")
-        .arg("-n")
-        .arg("-c")
-        .arg("1")
-        .arg("-W")
-        .arg("1")
-        .arg(ip.to_string())
-        .output()
-    {
-        Ok(output) => output.status.success(),
-        Err(_) => false,
-    }
+    let mut pinger = ping::new(IpAddr::V4(ip));
+    pinger.timeout(Duration::from_secs(1));
+    pinger.send().is_ok()
 }
 
 fn resolve_hostname(ip: Ipv4Addr) -> String {
