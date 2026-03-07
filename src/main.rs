@@ -7,7 +7,7 @@ use std::net::Ipv4Addr;
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use crossterm::execute;
@@ -51,6 +51,15 @@ struct InterfaceConfig {
     label: String,
     #[serde(with = "humantime_serde")]
     scan_timeout: Duration,
+    known_hosts: Vec<KnownHost>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct KnownHost {
+    address: String,
+    hostname: String,
+    #[serde(with = "humantime_serde")]
+    timestamp: SystemTime,
 }
 
 impl Default for InterfaceConfig {
@@ -59,6 +68,7 @@ impl Default for InterfaceConfig {
             enabled: true,
             label: String::new(),
             scan_timeout: Duration::from_secs(60),
+            known_hosts: Vec::new(),
         }
     }
 }
@@ -83,7 +93,8 @@ enum ScanEvent {
 struct HostRow {
     ip: String,
     hostname: String,
-    seen_at: Instant,
+    seen_at: SystemTime,
+    last_ping_at: Option<Instant>,
 }
 
 struct TabState {
@@ -98,11 +109,16 @@ struct App {
     tabs: Vec<Tab>,
     selected_tab: usize,
     networks_by_name: HashMap<String, InterfaceNetwork>,
+    interface_configs: BTreeMap<String, InterfaceConfig>,
     tab_states: Vec<TabState>,
 }
 
 impl App {
-    fn new(tabs: Vec<Tab>, available_networks: Vec<InterfaceNetwork>) -> Self {
+    fn new(
+        tabs: Vec<Tab>,
+        available_networks: Vec<InterfaceNetwork>,
+        interface_configs: BTreeMap<String, InterfaceConfig>,
+    ) -> Self {
         let mut networks_by_name = HashMap::new();
         for iface in available_networks {
             networks_by_name.insert(iface.name.clone(), iface);
@@ -119,8 +135,23 @@ impl App {
                         tab.interface_name
                     )
                 };
+                let scan_results = interface_configs
+                    .get(&tab.interface_name)
+                    .map(|cfg| {
+                        cfg.known_hosts
+                            .iter()
+                            .map(|host| HostRow {
+                                ip: host.address.clone(),
+                                hostname: host.hostname.clone(),
+                                seen_at: host.timestamp,
+                                last_ping_at: None,
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
                 TabState {
-                    scan_results: Vec::new(),
+                    scan_results,
                     status,
                     scanning: false,
                     scan_started_at: None,
@@ -133,6 +164,7 @@ impl App {
             tabs,
             selected_tab: 0,
             networks_by_name,
+            interface_configs,
             tab_states,
         }
     }
@@ -195,7 +227,6 @@ impl App {
         };
 
         let (tx, rx) = mpsc::channel();
-        tab_state.scan_results.clear();
         tab_state.status = format!(
             "Scanning {} in subnet {} (timeout {})...",
             iface.name,
@@ -218,11 +249,22 @@ impl App {
             if let Some(rx) = &tab_state.scan_rx {
                 while let Ok(evt) = rx.try_recv() {
                     match evt {
-                        ScanEvent::HostUp { ip, hostname } => tab_state.scan_results.push(HostRow {
-                            ip,
-                            hostname,
-                            seen_at: Instant::now(),
-                        }),
+                        ScanEvent::HostUp { ip, hostname } => {
+                            if let Some(existing) =
+                                tab_state.scan_results.iter_mut().find(|row| row.ip == ip)
+                            {
+                                existing.hostname = hostname;
+                                existing.seen_at = SystemTime::now();
+                                existing.last_ping_at = Some(Instant::now());
+                            } else {
+                                tab_state.scan_results.push(HostRow {
+                                    ip,
+                                    hostname,
+                                    seen_at: SystemTime::now(),
+                                    last_ping_at: Some(Instant::now()),
+                                });
+                            }
+                        }
                         ScanEvent::Done {
                             scanned,
                             alive,
@@ -251,6 +293,37 @@ impl App {
                 tab_state.scan_rx = None;
             }
         }
+    }
+
+    fn save_known_hosts_to_config(&self) -> Result<(), Box<dyn Error>> {
+        let mut interfaces_list = self.interface_configs.clone();
+
+        for (tab, state) in self.tabs.iter().zip(self.tab_states.iter()) {
+            let interface_config = interfaces_list
+                .entry(tab.interface_name.clone())
+                .or_insert_with(InterfaceConfig::default);
+            interface_config.known_hosts = state
+                .scan_results
+                .iter()
+                .map(|row| KnownHost {
+                    address: row.ip.clone(),
+                    hostname: row.hostname.clone(),
+                    timestamp: row.seen_at,
+                })
+                .collect();
+        }
+
+        let config = AppConfig {
+            interfaces: InterfacesConfig {
+                list: interfaces_list,
+            },
+        };
+        let xdg = BaseDirectories::with_prefix(APP_PREFIX)?;
+        let path = xdg.place_config_file(CONFIG_FILE_NAME)?;
+        let raw = toml::to_string_pretty(&config)?;
+        fs::write(path, raw)?;
+
+        Ok(())
     }
 }
 
@@ -282,7 +355,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         })
         .collect();
 
-    run_tui(App::new(tabs, available_interfaces))
+    run_tui(App::new(
+        tabs,
+        available_interfaces,
+        config.interfaces.list.clone(),
+    ))
 }
 
 fn get_available_ipv4_interfaces() -> Result<Vec<InterfaceNetwork>, Box<dyn Error>> {
@@ -329,6 +406,7 @@ fn load_or_create_config(interfaces: &[InterfaceNetwork]) -> Result<AppConfig, B
                             enabled: true,
                             label: iface.name.clone(),
                             scan_timeout: Duration::from_secs(60),
+                            known_hosts: Vec::new(),
                         },
                     )
                 })
@@ -407,6 +485,12 @@ fn run_tui(mut app: App) -> Result<(), Box<dyn Error>> {
     disable_raw_mode()?;
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
     terminal.show_cursor()?;
+
+    if let Err(err) = app.save_known_hosts_to_config()
+        && result.is_ok()
+    {
+        return Err(err);
+    }
 
     result
 }
@@ -535,18 +619,29 @@ fn draw_ui(frame: &mut Frame, app: &App) {
     frame.render_widget(info, body_chunks[0]);
 
     let now = Instant::now();
+    let now_system = SystemTime::now();
     let host_rows: Vec<Row> = active_tab_state
         .map(|state| {
             state
                 .scan_results
                 .iter()
                 .map(|entry| {
-                    let dot = if now.duration_since(entry.seen_at) <= PING_DOT_DURATION {
+                    let dot = if entry
+                        .last_ping_at
+                        .is_some_and(|pinged| now.duration_since(pinged) <= PING_DOT_DURATION)
+                    {
                         "."
                     } else {
                         " "
                     };
-                    let seen_ago = format!("{} ago", humantime::format_duration(now.duration_since(entry.seen_at)));
+                    let seen_ago = format!(
+                        "{} ago",
+                        humantime::format_duration(
+                            now_system
+                                .duration_since(entry.seen_at)
+                                .unwrap_or(Duration::from_secs(0))
+                        )
+                    );
                     Row::new(vec![
                         Cell::from(dot),
                         Cell::from(entry.ip.as_str()),
