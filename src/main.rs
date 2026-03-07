@@ -94,6 +94,7 @@ struct TabState {
     scan_results: Vec<String>,
     status: String,
     scanning: bool,
+    scan_started_at: Option<Instant>,
     scan_rx: Option<Receiver<ScanEvent>>,
 }
 
@@ -126,6 +127,7 @@ impl App {
                     scan_results: Vec::new(),
                     status,
                     scanning: false,
+                    scan_started_at: None,
                     scan_rx: None,
                 }
             })
@@ -205,6 +207,7 @@ impl App {
             humantime::format_duration(tab.scan_timeout)
         );
         tab_state.scanning = true;
+        tab_state.scan_started_at = Some(Instant::now());
         tab_state.scan_rx = Some(rx);
 
         thread::spawn(move || {
@@ -244,6 +247,7 @@ impl App {
 
             if finished {
                 tab_state.scanning = false;
+                tab_state.scan_started_at = None;
                 tab_state.scan_rx = None;
             }
         }
@@ -465,22 +469,43 @@ fn draw_ui(frame: &mut Frame, app: &App) {
     frame.render_widget(tabs, layout[0]);
 
     let active_tab_state = app.current_tab_state();
+    let active_tab = app.current_tab();
     let is_scanning = active_tab_state.is_some_and(|state| state.scanning);
-    let button_style = if is_scanning {
-        Style::default().fg(Color::Yellow)
-    } else {
-        Style::default().fg(Color::Green).bold()
-    };
-    let top_bar = Paragraph::new(Line::from(vec![Span::styled(
-        if is_scanning {
-            "[ Scanning... ]"
+    if is_scanning {
+        let (ratio, remaining) = if let (Some(state), Some(tab)) = (active_tab_state, active_tab) {
+            if let Some(started_at) = state.scan_started_at {
+                let elapsed = started_at.elapsed().min(tab.scan_timeout);
+                let total_secs = tab.scan_timeout.as_secs_f64();
+                let ratio = if total_secs == 0.0 {
+                    1.0
+                } else {
+                    (elapsed.as_secs_f64() / total_secs).clamp(0.0, 1.0)
+                };
+                (ratio, tab.scan_timeout.saturating_sub(elapsed))
+            } else {
+                (0.0, tab.scan_timeout)
+            }
         } else {
-            "[ Scan ]"
-        },
-        button_style,
-    )]))
-    .block(Block::default().borders(Borders::ALL).title("Actions"));
-    frame.render_widget(top_bar, layout[1]);
+            (0.0, Duration::from_secs(0))
+        };
+
+        let gauge = Gauge::default()
+            .block(Block::default().borders(Borders::ALL).title("Actions"))
+            .gauge_style(Style::default().fg(Color::Yellow))
+            .ratio(ratio)
+            .label(format!(
+                "[ Scanning... ] {} left",
+                humantime::format_duration(remaining)
+            ));
+        frame.render_widget(gauge, layout[1]);
+    } else {
+        let top_bar = Paragraph::new(Line::from(vec![Span::styled(
+            "[ Scan ]",
+            Style::default().fg(Color::Green).bold(),
+        )]))
+        .block(Block::default().borders(Borders::ALL).title("Actions"));
+        frame.render_widget(top_bar, layout[1]);
+    }
 
     let body_chunks = Layout::default()
         .direction(Direction::Vertical)
