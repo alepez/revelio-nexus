@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::error::Error;
 use std::fs;
 use std::io;
+use std::net::IpAddr;
 use std::net::Ipv4Addr;
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -13,6 +14,7 @@ use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
+use dns_lookup::lookup_addr;
 use if_addrs::{IfAddr, get_if_addrs};
 use ipnet::Ipv4Net;
 use ratatui::prelude::*;
@@ -81,7 +83,7 @@ struct Tab {
 }
 
 enum ScanEvent {
-    HostUp(String),
+    HostUp { ip: String, hostname: String },
     Done {
         scanned: usize,
         alive: usize,
@@ -91,8 +93,9 @@ enum ScanEvent {
 }
 
 struct HostRow {
-    host: String,
-    last_ping_at: Instant,
+    ip: String,
+    hostname: String,
+    seen_at: Instant,
 }
 
 struct TabState {
@@ -227,9 +230,10 @@ impl App {
             if let Some(rx) = &tab_state.scan_rx {
                 while let Ok(evt) = rx.try_recv() {
                     match evt {
-                        ScanEvent::HostUp(host) => tab_state.scan_results.push(HostRow {
-                            host,
-                            last_ping_at: Instant::now(),
+                        ScanEvent::HostUp { ip, hostname } => tab_state.scan_results.push(HostRow {
+                            ip,
+                            hostname,
+                            seen_at: Instant::now(),
                         }),
                         ScanEvent::Done {
                             scanned,
@@ -386,7 +390,10 @@ fn scan_subnet(net: Ipv4Net, scan_timeout: Duration, tx: Sender<ScanEvent>) {
         scanned += 1;
         if ping_host(host) {
             alive += 1;
-            let _ = tx.send(ScanEvent::HostUp(host.to_string()));
+            let _ = tx.send(ScanEvent::HostUp {
+                ip: host.to_string(),
+                hostname: resolve_hostname(host),
+            });
         }
     }
 
@@ -410,6 +417,13 @@ fn ping_host(ip: Ipv4Addr) -> bool {
     {
         Ok(output) => output.status.success(),
         Err(_) => false,
+    }
+}
+
+fn resolve_hostname(ip: Ipv4Addr) -> String {
+    match lookup_addr(&IpAddr::V4(ip)) {
+        Ok(hostname) if !hostname.trim().is_empty() => hostname,
+        _ => "-".to_string(),
     }
 }
 
@@ -560,18 +574,37 @@ fn draw_ui(frame: &mut Frame, app: &App) {
                 .scan_results
                 .iter()
                 .map(|entry| {
-                    let dot = if now.duration_since(entry.last_ping_at) <= PING_DOT_DURATION {
+                    let dot = if now.duration_since(entry.seen_at) <= PING_DOT_DURATION {
                         "."
                     } else {
                         " "
                     };
-                    Row::new(vec![Cell::from(dot), Cell::from(entry.host.as_str())])
+                    let seen_ago = format!("{} ago", humantime::format_duration(now.duration_since(entry.seen_at)));
+                    Row::new(vec![
+                        Cell::from(dot),
+                        Cell::from(entry.ip.as_str()),
+                        Cell::from(entry.hostname.as_str()),
+                        Cell::from(seen_ago),
+                    ])
                 })
                 .collect()
         })
         .unwrap_or_default();
-    let table = Table::new(host_rows, [Constraint::Length(2), Constraint::Min(3)])
-        .header(Row::new(vec![Cell::from(""), Cell::from("Host")]))
+    let table = Table::new(
+        host_rows,
+        [
+            Constraint::Length(2),
+            Constraint::Length(16),
+            Constraint::Min(10),
+            Constraint::Length(12),
+        ],
+    )
+        .header(Row::new(vec![
+            Cell::from(""),
+            Cell::from("IP"),
+            Cell::from("Hostname"),
+            Cell::from("Seen"),
+        ]))
         .column_spacing(1)
         .block(Block::default().borders(Borders::ALL).title("Hosts Up"));
     frame.render_widget(table, body_chunks[1]);
