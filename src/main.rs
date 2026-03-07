@@ -388,6 +388,33 @@ impl App {
         self.unselect_host();
     }
 
+    fn clear_down_hosts(&mut self) {
+        let reping_period = self.current_tab().map(|tab| tab.reping_period);
+        let Some(reping_period) = reping_period else { return };
+        let Some(tab_state) = self.current_tab_state_mut() else { return };
+        let now = Instant::now();
+        let selected = tab_state.selected_host_index;
+        tab_state.scan_results.retain(|entry| {
+            entry
+                .last_ping_success_at
+                .is_some_and(|pinged| now.duration_since(pinged) <= (reping_period * 2))
+        });
+        let new_len = tab_state.scan_results.len();
+        tab_state.selected_host_index = match selected {
+            None => None,
+            Some(i) if i >= new_len => if new_len == 0 { None } else { Some(new_len - 1) },
+            Some(i) => Some(i),
+        };
+        tab_state.status = "Cleared down hosts.".to_string();
+    }
+
+    fn clear_all_hosts(&mut self) {
+        let Some(tab_state) = self.current_tab_state_mut() else { return };
+        tab_state.scan_results.clear();
+        tab_state.selected_host_index = None;
+        tab_state.status = "Cleared all hosts.".to_string();
+    }
+
     fn start_scan(&mut self) {
         let Some(tab) = self.current_tab().cloned() else {
             return;
@@ -947,6 +974,8 @@ fn run_event_loop(
                         KeyCode::Left => app.previous_tab(),
                         KeyCode::Right | KeyCode::Tab => app.next_tab(),
                         KeyCode::Enter | KeyCode::Char('s') => app.start_scan(),
+                        KeyCode::Char('x') => app.clear_down_hosts(),
+                        KeyCode::Char('X') => app.clear_all_hosts(),
                         KeyCode::Up => app.select_prev_host(),
                         KeyCode::Down => app.select_next_host(),
                         _ => {}
@@ -1042,10 +1071,13 @@ fn draw_ui(frame: &mut Frame, app: &mut App) {
             .label(label);
         frame.render_widget(gauge, layout[1]);
     } else {
-        let top_bar = Paragraph::new(Line::from(vec![Span::styled(
-            "[ Scan ]",
-            Style::default().fg(Color::Green).bold(),
-        )]))
+        let top_bar = Paragraph::new(Line::from(vec![
+            Span::styled(" s: Scan ", Style::default().fg(Color::Green).bold()),
+            Span::raw("  "),
+            Span::styled(" c: Clear down ", Style::default().fg(Color::Yellow)),
+            Span::raw("  "),
+            Span::styled(" X: Clear all ", Style::default().fg(Color::Red)),
+        ]))
         .block(Block::default().borders(Borders::ALL).title("Actions"));
         frame.render_widget(top_bar, layout[1]);
     }
@@ -1240,7 +1272,7 @@ fn draw_ui(frame: &mut Frame, app: &mut App) {
     };
 
     let footer = Paragraph::new(
-        "Left/Right/Tab: switch interface | Enter or s: scan | Up/Down or click: select host | Esc: unselect/quit | q: quit",
+        "Left/Right: tab | s: scan | c: clear down | X: clear all | Up/Down/click: select host | Esc: unselect/quit | q: quit",
     )
     .style(Style::default().fg(Color::DarkGray));
     frame.render_widget(footer, layout[3]);
