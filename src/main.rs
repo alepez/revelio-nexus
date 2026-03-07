@@ -823,6 +823,25 @@ fn resolve_hostname(ip: Ipv4Addr) -> String {
     }
 }
 
+/// Reads the system ARP table (e.g. /proc/net/arp on Linux) and returns the MAC for the given IP, or "-" if not found.
+fn get_mac_for_ip(ip: &str) -> String {
+    let raw = match fs::read_to_string("/proc/net/arp") {
+        Ok(s) => s,
+        Err(_) => return "-".to_string(),
+    };
+    for line in raw.lines().skip(1) {
+        let mut cols = line.split_ascii_whitespace();
+        let Some(arp_ip) = cols.next() else { continue };
+        let _hw_type = cols.next();
+        let _flags = cols.next();
+        let Some(hw_addr) = cols.next() else { continue };
+        if arp_ip == ip && hw_addr != "00:00:00:00:00:00" {
+            return hw_addr.to_string();
+        }
+    }
+    "-".to_string()
+}
+
 fn run_tui(mut app: App) -> Result<(), Box<dyn Error>> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
@@ -979,7 +998,7 @@ fn draw_ui(frame: &mut Frame, app: &mut App) {
     let body_constraints = if has_selection {
         vec![
             Constraint::Length(4),
-            Constraint::Length(6),
+            Constraint::Length(7),
             Constraint::Min(3),
         ]
     } else {
@@ -1064,8 +1083,10 @@ fn draw_ui(frame: &mut Frame, app: &mut App) {
                         .duration_since(entry.last_seen_at)
                         .unwrap_or(Duration::from_secs(0)),
                 );
+                let mac = get_mac_for_ip(&entry.ip);
                 let lines = vec![
                     Line::from(format!("Address:  {}", entry.ip)),
+                    Line::from(format!("MAC:     {}", mac)),
                     Line::from(format!("Hostname: {}", entry.hostname)),
                     Line::from(format!("First seen: {}", first_seen_ago)),
                     Line::from(format!("Last seen:  {}", last_seen_ago)),
