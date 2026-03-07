@@ -49,6 +49,8 @@ struct InterfaceConfig {
     scan_timeout: Option<Duration>,
     #[serde(default = "default_ping_timeout", with = "humantime_serde")]
     ping_timeout: Duration,
+    #[serde(default = "default_parallel_probes")]
+    parallel_probes: usize,
     #[serde(with = "humantime_serde")]
     reping_period: Duration,
 }
@@ -108,6 +110,7 @@ impl Default for InterfaceConfig {
             label: String::new(),
             scan_timeout: Some(Duration::from_secs(60)),
             ping_timeout: default_ping_timeout(),
+            parallel_probes: default_parallel_probes(),
             reping_period: Duration::from_secs(10),
         }
     }
@@ -125,6 +128,7 @@ struct Tab {
     interface_name: String,
     scan_timeout: Option<Duration>,
     ping_timeout: Duration,
+    parallel_probes: usize,
     reping_period: Duration,
 }
 
@@ -334,7 +338,14 @@ impl App {
         tab_state.scan_hosts_probed = 0;
 
         thread::spawn(move || {
-            scan_subnet(net, &known_hosts, tab.scan_timeout, tab.ping_timeout, tx);
+            scan_subnet(
+                net,
+                &known_hosts,
+                tab.scan_timeout,
+                tab.ping_timeout,
+                tab.parallel_probes,
+                tx,
+            );
         });
     }
 
@@ -522,6 +533,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 interface_name: iface.name.clone(),
                 scan_timeout: config.scan_timeout,
                 ping_timeout: config.ping_timeout,
+                parallel_probes: config.parallel_probes.max(1),
                 reping_period: config.reping_period,
             })
         })
@@ -575,6 +587,7 @@ fn load_or_create_config(interfaces: &[InterfaceNetwork]) -> Result<AppConfig, B
                         label: iface.name.clone(),
                         scan_timeout: Some(Duration::from_secs(60)),
                         ping_timeout: default_ping_timeout(),
+                        parallel_probes: default_parallel_probes(),
                         reping_period: Duration::from_secs(10),
                     },
                 )
@@ -635,35 +648,55 @@ fn scan_subnet(
     known_hosts: &HashSet<Ipv4Addr>,
     scan_timeout: Option<Duration>,
     ping_timeout: Duration,
+    parallel_probes: usize,
     tx: Sender<ScanEvent>,
 ) {
     let start = Instant::now();
     let mut scanned = 0usize;
     let mut alive = 0usize;
     let mut timed_out = false;
+    let parallel_probes = parallel_probes.max(1);
+    let hosts_to_probe: Vec<Ipv4Addr> = net
+        .hosts()
+        .filter(|host| !known_hosts.contains(host))
+        .collect();
 
-    for host in net.hosts() {
+    for hosts_chunk in hosts_to_probe.chunks(parallel_probes) {
         if let Some(timeout) = scan_timeout
             && start.elapsed() >= timeout
         {
             timed_out = true;
             break;
         }
-        if known_hosts.contains(&host) {
-            continue;
-        }
-        scanned += 1;
-        let success = ping_host(host, ping_timeout);
-        let _ = tx.send(ScanEvent::HostPinged {
-            ip: host.to_string(),
-            success,
-        });
-        if success {
-            alive += 1;
-            let _ = tx.send(ScanEvent::HostUp {
-                ip: host.to_string(),
-                hostname: resolve_hostname(host),
+
+        let (results_tx, results_rx) = mpsc::channel();
+        let mut in_flight = 0usize;
+        for host in hosts_chunk.iter().copied() {
+            let results_tx = results_tx.clone();
+            thread::spawn(move || {
+                let success = ping_host(host, ping_timeout);
+                let _ = results_tx.send((host, success));
             });
+            in_flight += 1;
+        }
+        drop(results_tx);
+
+        for _ in 0..in_flight {
+            let Ok((host, success)) = results_rx.recv() else {
+                continue;
+            };
+            scanned += 1;
+            let _ = tx.send(ScanEvent::HostPinged {
+                ip: host.to_string(),
+                success,
+            });
+            if success {
+                alive += 1;
+                let _ = tx.send(ScanEvent::HostUp {
+                    ip: host.to_string(),
+                    hostname: resolve_hostname(host),
+                });
+            }
         }
     }
 
@@ -683,6 +716,10 @@ fn ping_host(ip: Ipv4Addr, timeout: Duration) -> bool {
 
 fn default_ping_timeout() -> Duration {
     Duration::from_millis(100)
+}
+
+fn default_parallel_probes() -> usize {
+    1
 }
 
 fn resolve_hostname(ip: Ipv4Addr) -> String {
