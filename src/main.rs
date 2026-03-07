@@ -4,6 +4,7 @@ use std::fs;
 use std::io;
 use std::net::IpAddr;
 use std::net::Ipv4Addr;
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
@@ -24,6 +25,7 @@ use xdg::BaseDirectories;
 
 const APP_PREFIX: &str = "revelio-nexus";
 const CONFIG_FILE_NAME: &str = "config.toml";
+const STATE_DIR_NAME: &str = "state";
 
 #[derive(Debug, Clone)]
 struct InterfaceNetwork {
@@ -51,7 +53,6 @@ struct InterfaceConfig {
     label: String,
     #[serde(with = "humantime_serde")]
     scan_timeout: Duration,
-    known_hosts: Vec<KnownHost>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -68,9 +69,14 @@ impl Default for InterfaceConfig {
             enabled: true,
             label: String::new(),
             scan_timeout: Duration::from_secs(60),
-            known_hosts: Vec::new(),
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+struct InterfaceState {
+    known_hosts: Vec<KnownHost>,
 }
 
 #[derive(Debug, Clone)]
@@ -109,7 +115,6 @@ struct App {
     tabs: Vec<Tab>,
     selected_tab: usize,
     networks_by_name: HashMap<String, InterfaceNetwork>,
-    interface_configs: BTreeMap<String, InterfaceConfig>,
     tab_states: Vec<TabState>,
 }
 
@@ -117,7 +122,7 @@ impl App {
     fn new(
         tabs: Vec<Tab>,
         available_networks: Vec<InterfaceNetwork>,
-        interface_configs: BTreeMap<String, InterfaceConfig>,
+        interface_states: BTreeMap<String, InterfaceState>,
     ) -> Self {
         let mut networks_by_name = HashMap::new();
         for iface in available_networks {
@@ -135,10 +140,11 @@ impl App {
                         tab.interface_name
                     )
                 };
-                let scan_results = interface_configs
+                let scan_results = interface_states
                     .get(&tab.interface_name)
-                    .map(|cfg| {
-                        cfg.known_hosts
+                    .map(|state| {
+                        state
+                            .known_hosts
                             .iter()
                             .map(|host| HostRow {
                                 ip: host.address.clone(),
@@ -164,7 +170,6 @@ impl App {
             tabs,
             selected_tab: 0,
             networks_by_name,
-            interface_configs,
             tab_states,
         }
     }
@@ -295,33 +300,25 @@ impl App {
         }
     }
 
-    fn save_known_hosts_to_config(&self) -> Result<(), Box<dyn Error>> {
-        let mut interfaces_list = self.interface_configs.clone();
-
+    fn save_interface_states(&self) -> Result<(), Box<dyn Error>> {
+        let state_dir = get_state_dir_path()?;
+        fs::create_dir_all(&state_dir)?;
         for (tab, state) in self.tabs.iter().zip(self.tab_states.iter()) {
-            let interface_config = interfaces_list
-                .entry(tab.interface_name.clone())
-                .or_insert_with(InterfaceConfig::default);
-            interface_config.known_hosts = state
-                .scan_results
-                .iter()
-                .map(|row| KnownHost {
-                    address: row.ip.clone(),
-                    hostname: row.hostname.clone(),
-                    timestamp: row.seen_at,
-                })
-                .collect();
+            let interface_state = InterfaceState {
+                known_hosts: state
+                    .scan_results
+                    .iter()
+                    .map(|row| KnownHost {
+                        address: row.ip.clone(),
+                        hostname: row.hostname.clone(),
+                        timestamp: row.seen_at,
+                    })
+                    .collect(),
+            };
+            let path = state_dir.join(interface_state_file_name(&tab.interface_name));
+            let raw = toml::to_string_pretty(&interface_state)?;
+            fs::write(path, raw)?;
         }
-
-        let config = AppConfig {
-            interfaces: InterfacesConfig {
-                list: interfaces_list,
-            },
-        };
-        let xdg = BaseDirectories::with_prefix(APP_PREFIX)?;
-        let path = xdg.place_config_file(CONFIG_FILE_NAME)?;
-        let raw = toml::to_string_pretty(&config)?;
-        fs::write(path, raw)?;
 
         Ok(())
     }
@@ -354,11 +351,12 @@ fn main() -> Result<(), Box<dyn Error>> {
             })
         })
         .collect();
+    let interface_states = load_interface_states(&tabs)?;
 
     run_tui(App::new(
         tabs,
         available_interfaces,
-        config.interfaces.list.clone(),
+        interface_states,
     ))
 }
 
@@ -406,7 +404,6 @@ fn load_or_create_config(interfaces: &[InterfaceNetwork]) -> Result<AppConfig, B
                             enabled: true,
                             label: iface.name.clone(),
                             scan_timeout: Duration::from_secs(60),
-                            known_hosts: Vec::new(),
                         },
                     )
                 })
@@ -419,6 +416,47 @@ fn load_or_create_config(interfaces: &[InterfaceNetwork]) -> Result<AppConfig, B
     fs::write(path, raw)?;
 
     Ok(config)
+}
+
+fn load_interface_states(tabs: &[Tab]) -> Result<BTreeMap<String, InterfaceState>, Box<dyn Error>> {
+    let mut states = BTreeMap::new();
+
+    for tab in tabs {
+        let path = get_state_dir_path()?.join(interface_state_file_name(&tab.interface_name));
+        match fs::read_to_string(path) {
+            Ok(raw) => {
+                let state: InterfaceState = toml::from_str(&raw)?;
+                states.insert(tab.interface_name.clone(), state);
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(Box::new(err)),
+        }
+    }
+
+    Ok(states)
+}
+
+fn get_state_dir_path() -> Result<PathBuf, Box<dyn Error>> {
+    let xdg = BaseDirectories::with_prefix(APP_PREFIX)?;
+    let config_path = xdg.place_config_file(CONFIG_FILE_NAME)?;
+    let Some(config_dir) = config_path.parent() else {
+        return Err(io::Error::other("Config path has no parent directory").into());
+    };
+    Ok(config_dir.join(STATE_DIR_NAME))
+}
+
+fn interface_state_file_name(interface_name: &str) -> String {
+    let sanitized: String = interface_name
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("{sanitized}.toml")
 }
 
 fn scan_subnet(net: Ipv4Net, scan_timeout: Duration, tx: Sender<ScanEvent>) {
@@ -486,7 +524,7 @@ fn run_tui(mut app: App) -> Result<(), Box<dyn Error>> {
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
     terminal.show_cursor()?;
 
-    if let Err(err) = app.save_known_hosts_to_config()
+    if let Err(err) = app.save_interface_states()
         && result.is_ok()
     {
         return Err(err);
