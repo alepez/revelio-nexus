@@ -121,7 +121,10 @@ struct Tab {
 }
 
 enum ScanEvent {
-    HostUp { ip: String, hostname: String },
+    HostUp {
+        ip: String,
+        hostname: String,
+    },
     Done {
         scanned: usize,
         alive: usize,
@@ -391,11 +394,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         .collect();
     let interface_states = load_interface_states(&tabs)?;
 
-    run_tui(App::new(
-        tabs,
-        available_interfaces,
-        interface_states,
-    ))
+    run_tui(App::new(tabs, available_interfaces, interface_states))
 }
 
 fn get_available_ipv4_interfaces() -> Result<Vec<InterfaceNetwork>, Box<dyn Error>> {
@@ -708,13 +707,10 @@ fn draw_ui(frame: &mut Frame, app: &App) {
                     } else {
                         " "
                     };
-                    let seen_ago = format!(
-                        "{} ago",
-                        format_duration(
-                            now_system
-                                .duration_since(entry.last_seen_at)
-                                .unwrap_or(Duration::from_secs(0))
-                        )
+                    let seen_ago = format_duration(
+                        now_system
+                            .duration_since(entry.last_seen_at)
+                            .unwrap_or(Duration::from_secs(0)),
                     );
                     Row::new(vec![
                         Cell::from(dot),
@@ -735,14 +731,14 @@ fn draw_ui(frame: &mut Frame, app: &App) {
             Constraint::Length(12),
         ],
     )
-        .header(Row::new(vec![
-            Cell::from(""),
-            Cell::from("IP"),
-            Cell::from("Hostname"),
-            Cell::from("Seen"),
-        ]))
-        .column_spacing(1)
-        .block(Block::default().borders(Borders::ALL).title("Hosts Up"));
+    .header(Row::new(vec![
+        Cell::from(""),
+        Cell::from("IP"),
+        Cell::from("Hostname"),
+        Cell::from("Seen"),
+    ]))
+    .column_spacing(1)
+    .block(Block::default().borders(Borders::ALL).title("Hosts Up"));
     frame.render_widget(table, body_chunks[1]);
 
     let footer =
@@ -750,7 +746,6 @@ fn draw_ui(frame: &mut Frame, app: &App) {
             .style(Style::default().fg(Color::DarkGray));
     frame.render_widget(footer, layout[3]);
 }
-
 
 // use humantime, but only with seconds resolution
 fn format_duration(duration: Duration) -> String {
