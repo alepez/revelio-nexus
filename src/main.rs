@@ -63,18 +63,6 @@ impl Default for InterfaceConfig {
     }
 }
 
-#[derive(Debug, Deserialize, Default)]
-struct LegacyInterfacesConfig {
-    #[serde(default)]
-    list: Vec<String>,
-}
-
-#[derive(Debug, Deserialize, Default)]
-struct LegacyAppConfig {
-    #[serde(default)]
-    interfaces: LegacyInterfacesConfig,
-}
-
 #[derive(Debug, Clone)]
 struct Tab {
     title: String,
@@ -326,28 +314,7 @@ fn load_or_create_config(interfaces: &[InterfaceNetwork]) -> Result<AppConfig, B
 
     if let Some(path) = xdg.find_config_file(CONFIG_FILE_NAME) {
         let raw = fs::read_to_string(path)?;
-        let config: AppConfig = match toml::from_str(&raw) {
-            Ok(config) => config,
-            Err(_) => {
-                let legacy: LegacyAppConfig = toml::from_str(&raw)?;
-                let enabled_set: HashSet<&str> =
-                    legacy.interfaces.list.iter().map(String::as_str).collect();
-                let list = interfaces
-                    .iter()
-                    .map(|iface| {
-                        let cfg = InterfaceConfig {
-                            enabled: enabled_set.contains(iface.name.as_str()),
-                            label: iface.name.clone(),
-                            scan_timeout: Duration::from_secs(60),
-                        };
-                        (iface.name.clone(), cfg)
-                    })
-                    .collect();
-                AppConfig {
-                    interfaces: InterfacesConfig { list },
-                }
-            }
-        };
+        let config: AppConfig = toml::from_str(&raw)?;
         return Ok(config);
     }
 
