@@ -9,11 +9,13 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use crossterm::event::{self, Event, KeyCode, KeyEventKind};
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, MouseButton, MouseEventKind};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
+use crossterm::event::EnableMouseCapture;
+use crossterm::event::DisableMouseCapture;
 use dns_lookup::lookup_addr;
 use if_addrs::{IfAddr, get_if_addrs};
 use ipnet::Ipv4Net;
@@ -177,6 +179,7 @@ struct TabState {
     last_pinged_host: Option<String>,
     waiting_for_ping_reply: bool,
     last_ping_succeeded: Option<bool>,
+    selected_host_index: Option<usize>,
 }
 
 struct App {
@@ -187,6 +190,9 @@ struct App {
     host_ping_tx: Sender<HostPingEvent>,
     host_ping_rx: Receiver<HostPingEvent>,
     started_at: SystemTime,
+    /// Areas last used when drawing; used to interpret mouse clicks.
+    last_table_rect: Option<Rect>,
+    last_selected_host_rect: Option<Rect>,
 }
 
 impl App {
@@ -241,6 +247,7 @@ impl App {
                     last_pinged_host: None,
                     waiting_for_ping_reply: false,
                     last_ping_succeeded: None,
+                    selected_host_index: None,
                 }
             })
             .collect();
@@ -253,6 +260,8 @@ impl App {
             host_ping_tx,
             host_ping_rx,
             started_at: SystemTime::now(),
+            last_table_rect: None,
+            last_selected_host_rect: None,
         }
     }
 
@@ -286,6 +295,91 @@ impl App {
         } else {
             self.selected_tab - 1
         };
+    }
+
+    fn current_tab_state_mut(&mut self) -> Option<&mut TabState> {
+        self.tab_states.get_mut(self.selected_tab)
+    }
+
+    fn select_host(&mut self, index: usize) {
+        if let Some(state) = self.current_tab_state_mut() {
+            if index < state.scan_results.len() {
+                state.selected_host_index = Some(index);
+            }
+        }
+    }
+
+    fn unselect_host(&mut self) {
+        if let Some(state) = self.current_tab_state_mut() {
+            state.selected_host_index = None;
+        }
+    }
+
+    fn select_prev_host(&mut self) {
+        if let Some(state) = self.current_tab_state_mut() {
+            let len = state.scan_results.len();
+            if len == 0 {
+                state.selected_host_index = None;
+                return;
+            }
+            state.selected_host_index = match state.selected_host_index {
+                None => Some(len - 1),
+                Some(0) => Some(0),
+                Some(i) => Some(i - 1),
+            };
+        }
+    }
+
+    fn select_next_host(&mut self) {
+        if let Some(state) = self.current_tab_state_mut() {
+            let len = state.scan_results.len();
+            if len == 0 {
+                state.selected_host_index = None;
+                return;
+            }
+            state.selected_host_index = match state.selected_host_index {
+                None => Some(0),
+                Some(i) if i + 1 >= len => Some(len - 1),
+                Some(i) => Some(i + 1),
+            };
+        }
+    }
+
+    /// Returns true if the click was consumed (e.g. selected a row).
+    fn handle_mouse_click(&mut self, x: u16, y: u16) {
+        let table_rect = match self.last_table_rect {
+            Some(r) => r,
+            None => return,
+        };
+        let selected_host_rect = self.last_selected_host_rect;
+
+        let in_table = x >= table_rect.x
+            && x < table_rect.x + table_rect.width
+            && y >= table_rect.y
+            && y < table_rect.y + table_rect.height;
+        let in_selected_block = selected_host_rect
+            .is_some_and(|r| x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height);
+
+        if in_selected_block {
+            return;
+        }
+        if in_table {
+            let Some(state) = self.current_tab_state() else { return };
+            // Table block: 1 line top border + 1 line title, then header row, then data rows
+            let content_top = table_rect.y + 2;
+            let header_height = 1;
+            let data_top = content_top + header_height;
+            if y < data_top {
+                return;
+            }
+            let row_height = 1;
+            let row_index = ((y - data_top) / row_height) as usize;
+            if row_index < state.scan_results.len() {
+                self.select_host(row_index);
+            }
+            return;
+        }
+        self.unselect_host();
     }
 
     fn start_scan(&mut self) {
@@ -733,12 +827,14 @@ fn run_tui(mut app: App) -> Result<(), Box<dyn Error>> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
+    execute!(stdout, EnableMouseCapture)?;
 
     let backend = ratatui::backend::CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
     let result = run_event_loop(&mut terminal, &mut app);
 
+    execute!(terminal.backend_mut(), DisableMouseCapture)?;
     disable_raw_mode()?;
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
     terminal.show_cursor()?;
@@ -762,22 +858,38 @@ fn run_event_loop(
         app.schedule_host_repings();
         terminal.draw(|frame| draw_ui(frame, app))?;
 
-        if event::poll(Duration::from_millis(100))?
-            && let Event::Key(key) = event::read()?
-            && key.kind == KeyEventKind::Press
-        {
-            match key.code {
-                KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
-                KeyCode::Left => app.previous_tab(),
-                KeyCode::Right | KeyCode::Tab => app.next_tab(),
-                KeyCode::Enter | KeyCode::Char('s') => app.start_scan(),
+        if event::poll(Duration::from_millis(100))? {
+            match event::read()? {
+                Event::Key(key) if key.kind == KeyEventKind::Press => {
+                    match key.code {
+                        KeyCode::Char('q') => return Ok(()),
+                        KeyCode::Esc => {
+                            if app.current_tab_state().and_then(|s| s.selected_host_index).is_some() {
+                                app.unselect_host();
+                            } else {
+                                return Ok(());
+                            }
+                        }
+                        KeyCode::Left => app.previous_tab(),
+                        KeyCode::Right | KeyCode::Tab => app.next_tab(),
+                        KeyCode::Enter | KeyCode::Char('s') => app.start_scan(),
+                        KeyCode::Up => app.select_prev_host(),
+                        KeyCode::Down => app.select_next_host(),
+                        _ => {}
+                    }
+                }
+                Event::Mouse(mouse) => {
+                    if let MouseEventKind::Down(MouseButton::Left) = mouse.kind {
+                        app.handle_mouse_click(mouse.column, mouse.row);
+                    }
+                }
                 _ => {}
             }
         }
     }
 }
 
-fn draw_ui(frame: &mut Frame, app: &App) {
+fn draw_ui(frame: &mut Frame, app: &mut App) {
     let layout = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -787,6 +899,11 @@ fn draw_ui(frame: &mut Frame, app: &App) {
             Constraint::Length(2),
         ])
         .split(frame.area());
+
+    let has_selection = app
+        .current_tab_state()
+        .and_then(|s| s.selected_host_index)
+        .is_some();
 
     let tab_titles: Vec<Line> = app
         .tabs
@@ -859,9 +976,18 @@ fn draw_ui(frame: &mut Frame, app: &App) {
         frame.render_widget(top_bar, layout[1]);
     }
 
+    let body_constraints = if has_selection {
+        vec![
+            Constraint::Length(4),
+            Constraint::Length(6),
+            Constraint::Min(3),
+        ]
+    } else {
+        vec![Constraint::Length(4), Constraint::Min(3)]
+    };
     let body_chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(4), Constraint::Min(3)])
+        .constraints(body_constraints)
         .split(layout[2]);
     let info_chunks = Layout::default()
         .direction(Direction::Horizontal)
@@ -918,6 +1044,40 @@ fn draw_ui(frame: &mut Frame, app: &App) {
     };
     frame.render_widget(ping_block, info_chunks[1]);
 
+    let table_chunk_index = if has_selection { 2 } else { 1 };
+    let table_area = body_chunks[table_chunk_index];
+
+    if has_selection {
+        if let (Some(state), Some(idx)) = (
+            active_tab_state,
+            app.current_tab_state().and_then(|s| s.selected_host_index),
+        ) {
+            if let Some(entry) = state.scan_results.get(idx) {
+                let now_system = SystemTime::now();
+                let first_seen_ago = format_duration(
+                    now_system
+                        .duration_since(entry.first_seen_at)
+                        .unwrap_or(Duration::from_secs(0)),
+                );
+                let last_seen_ago = format_duration(
+                    now_system
+                        .duration_since(entry.last_seen_at)
+                        .unwrap_or(Duration::from_secs(0)),
+                );
+                let lines = vec![
+                    Line::from(format!("Address:  {}", entry.ip)),
+                    Line::from(format!("Hostname: {}", entry.hostname)),
+                    Line::from(format!("First seen: {}", first_seen_ago)),
+                    Line::from(format!("Last seen:  {}", last_seen_ago)),
+                ];
+                let block = Paragraph::new(lines)
+                    .block(Block::default().borders(Borders::ALL).title("Selected host"))
+                    .wrap(Wrap { trim: true });
+                frame.render_widget(block, body_chunks[1]);
+            }
+        }
+    }
+
     let now = Instant::now();
     let now_system = SystemTime::now();
     let reping_period = active_tab
@@ -965,6 +1125,10 @@ fn draw_ui(frame: &mut Frame, app: &App) {
                 .collect()
         })
         .unwrap_or_default();
+    let selected_index = app
+        .current_tab_state()
+        .and_then(|s| s.selected_host_index);
+    let mut table_state = ratatui::widgets::TableState::default().with_selected(selected_index);
     let table = Table::new(
         host_rows,
         [
@@ -983,12 +1147,22 @@ fn draw_ui(frame: &mut Frame, app: &App) {
         Cell::from("Last seen"),
     ]))
     .column_spacing(1)
-    .block(Block::default().borders(Borders::ALL).title("Hosts Up"));
-    frame.render_widget(table, body_chunks[1]);
+    .block(Block::default().borders(Borders::ALL).title("Hosts Up"))
+    .highlight_spacing(ratatui::widgets::HighlightSpacing::WhenSelected)
+    .row_highlight_style(Style::default().bg(Color::DarkGray));
+    frame.render_stateful_widget(table, table_area, &mut table_state);
 
-    let footer =
-        Paragraph::new("Left/Right/Tab: switch interface | Enter or s: scan | q/Esc: quit")
-            .style(Style::default().fg(Color::DarkGray));
+    app.last_table_rect = Some(table_area);
+    app.last_selected_host_rect = if has_selection {
+        Some(body_chunks[1])
+    } else {
+        None
+    };
+
+    let footer = Paragraph::new(
+        "Left/Right/Tab: switch interface | Enter or s: scan | Up/Down or click: select host | Esc: unselect/quit | q: quit",
+    )
+    .style(Style::default().fg(Color::DarkGray));
     frame.render_widget(footer, layout[3]);
 }
 
