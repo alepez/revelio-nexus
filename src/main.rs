@@ -10,13 +10,11 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use crossterm::event::{self, Event, KeyCode, KeyEventKind, MouseButton, MouseEventKind};
+use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
-use crossterm::event::EnableMouseCapture;
-use crossterm::event::DisableMouseCapture;
 use dns_lookup::lookup_addr;
 use if_addrs::{IfAddr, get_if_addrs};
 use ipnet::Ipv4Net;
@@ -192,9 +190,6 @@ struct App {
     host_ping_tx: Sender<HostPingEvent>,
     host_ping_rx: Receiver<HostPingEvent>,
     started_at: SystemTime,
-    /// Areas last used when drawing; used to interpret mouse clicks.
-    last_table_rect: Option<Rect>,
-    last_selected_host_rect: Option<Rect>,
     /// OUI database for MAC vendor lookup (Wireshark manuf). None if not loaded.
     oui_db: Option<OuiDatabase>,
 }
@@ -265,8 +260,6 @@ impl App {
             host_ping_tx,
             host_ping_rx,
             started_at: SystemTime::now(),
-            last_table_rect: None,
-            last_selected_host_rect: None,
             oui_db,
         }
     }
@@ -322,70 +315,31 @@ impl App {
     }
 
     fn select_prev_host(&mut self) {
-        if let Some(state) = self.current_tab_state_mut() {
+        if let Some(state) = self.current_tab_state() {
             let len = state.scan_results.len();
             if len == 0 {
-                state.selected_host_index = None;
+                self.unselect_host();
                 return;
             }
-            state.selected_host_index = match state.selected_host_index {
-                None => Some(len - 1),
-                Some(0) => Some(0),
-                Some(i) => Some(i - 1),
-            };
+            let i = state.selected_host_index.map_or(len - 1, |i| i.saturating_sub(1));
+            self.select_host(i);
         }
     }
 
     fn select_next_host(&mut self) {
-        if let Some(state) = self.current_tab_state_mut() {
+        if let Some(state) = self.current_tab_state() {
             let len = state.scan_results.len();
             if len == 0 {
-                state.selected_host_index = None;
+                self.unselect_host();
                 return;
             }
-            state.selected_host_index = match state.selected_host_index {
-                None => Some(0),
-                Some(i) if i + 1 >= len => Some(len - 1),
-                Some(i) => Some(i + 1),
+            let i = match state.selected_host_index {
+                None => 0,
+                Some(i) if i + 1 >= len => len - 1,
+                Some(i) => i + 1,
             };
+            self.select_host(i);
         }
-    }
-
-    /// Returns true if the click was consumed (e.g. selected a row).
-    fn handle_mouse_click(&mut self, x: u16, y: u16) {
-        let table_rect = match self.last_table_rect {
-            Some(r) => r,
-            None => return,
-        };
-        let selected_host_rect = self.last_selected_host_rect;
-
-        let in_table = x >= table_rect.x
-            && x < table_rect.x + table_rect.width
-            && y >= table_rect.y
-            && y < table_rect.y + table_rect.height;
-        let in_selected_block = selected_host_rect
-            .is_some_and(|r| x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height);
-
-        if in_selected_block {
-            return;
-        }
-        if in_table {
-            let Some(state) = self.current_tab_state() else { return };
-            // Table block: 1 line top border + 1 line title, then header row, then data rows
-            let content_top = table_rect.y + 2;
-            let header_height = 1;
-            let data_top = content_top + header_height;
-            if y < data_top {
-                return;
-            }
-            let row_height = 1;
-            let row_index = ((y - data_top) / row_height) as usize;
-            if row_index < state.scan_results.len() {
-                self.select_host(row_index);
-            }
-            return;
-        }
-        self.unselect_host();
     }
 
     fn clear_down_hosts(&mut self) {
@@ -928,14 +882,12 @@ fn run_tui(mut app: App) -> Result<(), Box<dyn Error>> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
-    execute!(stdout, EnableMouseCapture)?;
 
     let backend = ratatui::backend::CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
     let result = run_event_loop(&mut terminal, &mut app);
 
-    execute!(terminal.backend_mut(), DisableMouseCapture)?;
     disable_raw_mode()?;
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
     terminal.show_cursor()?;
@@ -979,11 +931,6 @@ fn run_event_loop(
                         KeyCode::Up => app.select_prev_host(),
                         KeyCode::Down => app.select_next_host(),
                         _ => {}
-                    }
-                }
-                Event::Mouse(mouse) => {
-                    if let MouseEventKind::Down(MouseButton::Left) = mouse.kind {
-                        app.handle_mouse_click(mouse.column, mouse.row);
                     }
                 }
                 _ => {}
@@ -1264,15 +1211,8 @@ fn draw_ui(frame: &mut Frame, app: &mut App) {
     .row_highlight_style(Style::default().bg(Color::DarkGray));
     frame.render_stateful_widget(table, table_area, &mut table_state);
 
-    app.last_table_rect = Some(table_area);
-    app.last_selected_host_rect = if has_selection {
-        Some(body_chunks[1])
-    } else {
-        None
-    };
-
     let footer = Paragraph::new(
-        "Left/Right: tab | s: scan | c: clear down | X: clear all | Up/Down/click: select host | Esc: unselect/quit | q: quit",
+        "Left/Right: tab | s: scan | c: clear down | X: clear all | Up/Down: select host | Esc: unselect/quit | q: quit",
     )
     .style(Style::default().fg(Color::DarkGray));
     frame.render_widget(footer, layout[3]);
