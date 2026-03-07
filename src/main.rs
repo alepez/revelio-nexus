@@ -1019,11 +1019,11 @@ fn draw_ui(frame: &mut Frame, app: &mut App) {
         frame.render_widget(gauge, layout[1]);
     } else {
         let top_bar = Paragraph::new(Line::from(vec![
-            Span::styled(" s: Scan ", Style::default().fg(Color::Green).bold()),
+            Span::raw(" s: Scan "),
             Span::raw("  "),
-            Span::styled(" c: Clear down ", Style::default().fg(Color::Yellow)),
+            Span::raw(" c: Clear down "),
             Span::raw("  "),
-            Span::styled(" X: Clear all ", Style::default().fg(Color::Red)),
+            Span::raw(" X: Clear all "),
         ]))
         .block(Block::default().borders(Borders::ALL).title("Actions"));
         frame.render_widget(top_bar, layout[1]);
