@@ -124,6 +124,10 @@ struct Tab {
 }
 
 enum ScanEvent {
+    HostPinged {
+        ip: String,
+        success: bool,
+    },
     HostUp {
         ip: String,
         hostname: String,
@@ -324,6 +328,11 @@ impl App {
             if let Some(rx) = &tab_state.scan_rx {
                 while let Ok(evt) = rx.try_recv() {
                     match evt {
+                        ScanEvent::HostPinged { ip, success } => {
+                            tab_state.last_pinged_host = Some(ip);
+                            tab_state.waiting_for_ping_reply = false;
+                            tab_state.last_ping_succeeded = Some(success);
+                        }
                         ScanEvent::HostUp { ip, hostname } => {
                             if let Some(existing) =
                                 tab_state.scan_results.iter_mut().find(|row| row.ip == ip)
@@ -616,7 +625,12 @@ fn scan_subnet(
             continue;
         }
         scanned += 1;
-        if ping_host(host) {
+        let success = ping_host(host);
+        let _ = tx.send(ScanEvent::HostPinged {
+            ip: host.to_string(),
+            success,
+        });
+        if success {
             alive += 1;
             let _ = tx.send(ScanEvent::HostUp {
                 ip: host.to_string(),
