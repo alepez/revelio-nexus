@@ -5,6 +5,7 @@ use std::io;
 use std::net::IpAddr;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
+use std::process::Command;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
@@ -19,6 +20,7 @@ use crossterm::event::DisableMouseCapture;
 use dns_lookup::lookup_addr;
 use if_addrs::{IfAddr, get_if_addrs};
 use ipnet::Ipv4Net;
+use oui::OuiDatabase;
 use ratatui::prelude::*;
 use ratatui::widgets::*;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -193,6 +195,8 @@ struct App {
     /// Areas last used when drawing; used to interpret mouse clicks.
     last_table_rect: Option<Rect>,
     last_selected_host_rect: Option<Rect>,
+    /// OUI database for MAC vendor lookup (Wireshark manuf). None if not loaded.
+    oui_db: Option<OuiDatabase>,
 }
 
 impl App {
@@ -200,6 +204,7 @@ impl App {
         tabs: Vec<Tab>,
         available_networks: Vec<InterfaceNetwork>,
         interface_states: BTreeMap<String, InterfaceState>,
+        oui_db: Option<OuiDatabase>,
     ) -> Self {
         let mut networks_by_name = HashMap::new();
         for iface in available_networks {
@@ -262,6 +267,7 @@ impl App {
             started_at: SystemTime::now(),
             last_table_rect: None,
             last_selected_host_rect: None,
+            oui_db,
         }
     }
 
@@ -634,7 +640,41 @@ fn main() -> Result<(), Box<dyn Error>> {
         .collect();
     let interface_states = load_interface_states(&tabs)?;
 
-    run_tui(App::new(tabs, available_interfaces, interface_states))
+    let oui_db = load_oui_database();
+    run_tui(App::new(
+        tabs,
+        available_interfaces,
+        interface_states,
+        oui_db,
+    ))
+}
+
+/// Load OUI (Wireshark manuf) database for MAC vendor lookup.
+/// Tries: XDG config "manuf", then /usr/share/wireshark/manuf, then generates one via `tshark -G manuf` into config dir.
+fn load_oui_database() -> Option<OuiDatabase> {
+    let xdg = BaseDirectories::with_prefix(APP_PREFIX).ok()?;
+
+    if let Some(path) = xdg.find_config_file("manuf") {
+        if let Ok(db) = OuiDatabase::new_from_file(path) {
+            return Some(db);
+        }
+    }
+
+    if let Ok(db) = OuiDatabase::new_from_file("/usr/share/wireshark/manuf") {
+        return Some(db);
+    }
+
+    if let Ok(manuf_path) = xdg.place_config_file("manuf") {
+        let output = Command::new("tshark").args(["-G", "manuf"]).output().ok()?;
+        if output.status.success() && !output.stdout.is_empty() {
+            let _ = fs::write(&manuf_path, output.stdout);
+            if let Ok(db) = OuiDatabase::new_from_file(manuf_path) {
+                return Some(db);
+            }
+        }
+    }
+
+    None
 }
 
 fn get_available_ipv4_interfaces() -> Result<Vec<InterfaceNetwork>, Box<dyn Error>> {
@@ -840,6 +880,21 @@ fn get_mac_for_ip(ip: &str) -> String {
         }
     }
     "-".to_string()
+}
+
+/// Looks up manufacturer name for a MAC using the OUI database. Returns None if db not loaded or MAC not found.
+fn get_manufacturer(oui_db: &Option<OuiDatabase>, mac: &str) -> Option<String> {
+    let db = oui_db.as_ref()?;
+    if mac == "-" {
+        return None;
+    }
+    let entry = db.query_by_str(mac).ok().flatten()?;
+    let name = entry.name_long.unwrap_or(entry.name_short);
+    if name.is_empty() {
+        None
+    } else {
+        Some(name)
+    }
 }
 
 fn run_tui(mut app: App) -> Result<(), Box<dyn Error>> {
@@ -1084,9 +1139,13 @@ fn draw_ui(frame: &mut Frame, app: &mut App) {
                         .unwrap_or(Duration::from_secs(0)),
                 );
                 let mac = get_mac_for_ip(&entry.ip);
+                let mac_line = match get_manufacturer(&app.oui_db, &mac) {
+                    Some(manufacturer) => format!("MAC:     {}  ({})", mac, manufacturer),
+                    None => format!("MAC:     {}", mac),
+                };
                 let lines = vec![
                     Line::from(format!("Address:  {}", entry.ip)),
-                    Line::from(format!("MAC:     {}", mac)),
+                    Line::from(mac_line),
                     Line::from(format!("Hostname: {}", entry.hostname)),
                     Line::from(format!("First seen: {}", first_seen_ago)),
                     Line::from(format!("Last seen:  {}", last_seen_ago)),
