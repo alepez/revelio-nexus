@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::error::Error;
 use std::fs;
 use std::io;
@@ -39,7 +39,73 @@ struct AppConfig {
 #[derive(Debug, Serialize, Deserialize, Default)]
 struct InterfacesConfig {
     #[serde(default)]
+    list: BTreeMap<String, InterfaceConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct InterfaceConfig {
+    #[serde(default = "default_enabled")]
+    enabled: bool,
+    #[serde(default)]
+    label: String,
+    #[serde(
+        default = "default_scan_timeout",
+        serialize_with = "serialize_duration",
+        deserialize_with = "deserialize_duration"
+    )]
+    scan_timeout: Duration,
+}
+
+impl Default for InterfaceConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_enabled(),
+            label: String::new(),
+            scan_timeout: default_scan_timeout(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct LegacyInterfacesConfig {
+    #[serde(default)]
     list: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct LegacyAppConfig {
+    #[serde(default)]
+    interfaces: LegacyInterfacesConfig,
+}
+
+#[derive(Debug, Clone)]
+struct Tab {
+    title: String,
+    interface_name: String,
+    scan_timeout: Duration,
+}
+
+fn default_enabled() -> bool {
+    true
+}
+
+fn default_scan_timeout() -> Duration {
+    Duration::from_secs(1)
+}
+
+fn serialize_duration<S>(duration: &Duration, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    serializer.serialize_str(&humantime::format_duration(*duration).to_string())
+}
+
+fn deserialize_duration<'de, D>(deserializer: D) -> Result<Duration, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+    humantime::parse_duration(&raw).map_err(serde::de::Error::custom)
 }
 
 enum ScanEvent {
@@ -48,6 +114,7 @@ enum ScanEvent {
         scanned: usize,
         alive: usize,
         elapsed: Duration,
+        timed_out: bool,
     },
 }
 
@@ -59,14 +126,14 @@ struct TabState {
 }
 
 struct App {
-    tabs: Vec<String>,
+    tabs: Vec<Tab>,
     selected_tab: usize,
     networks_by_name: HashMap<String, InterfaceNetwork>,
     tab_states: Vec<TabState>,
 }
 
 impl App {
-    fn new(tabs: Vec<String>, available_networks: Vec<InterfaceNetwork>) -> Self {
+    fn new(tabs: Vec<Tab>, available_networks: Vec<InterfaceNetwork>) -> Self {
         let mut networks_by_name = HashMap::new();
         for iface in available_networks {
             networks_by_name.insert(iface.name.clone(), iface);
@@ -74,11 +141,11 @@ impl App {
 
         let tab_states = tabs
             .iter()
-            .map(|tab_name| {
-                let status = if networks_by_name.contains_key(tab_name) {
+            .map(|tab| {
+                let status = if networks_by_name.contains_key(&tab.interface_name) {
                     "Press Enter or s to scan this interface.".to_string()
                 } else {
-                    format!("Interface '{tab_name}' is not currently available.")
+                    format!("Interface '{}' is not currently available.", tab.interface_name)
                 };
                 TabState {
                     scan_results: Vec::new(),
@@ -98,7 +165,13 @@ impl App {
     }
 
     fn current_tab_name(&self) -> Option<&str> {
-        self.tabs.get(self.selected_tab).map(String::as_str)
+        self.tabs
+            .get(self.selected_tab)
+            .map(|tab| tab.interface_name.as_str())
+    }
+
+    fn current_tab(&self) -> Option<&Tab> {
+        self.tabs.get(self.selected_tab)
     }
 
     fn current_tab_state(&self) -> Option<&TabState> {
@@ -124,7 +197,7 @@ impl App {
     }
 
     fn start_scan(&mut self) {
-        let Some(tab_name) = self.current_tab_name().map(str::to_string) else {
+        let Some(tab) = self.current_tab().cloned() else {
             return;
         };
 
@@ -135,8 +208,8 @@ impl App {
             return;
         }
 
-        let Some(iface) = self.networks_by_name.get(&tab_name).cloned() else {
-            tab_state.status = format!("Interface '{tab_name}' is not currently available.");
+        let Some(iface) = self.networks_by_name.get(&tab.interface_name).cloned() else {
+            tab_state.status = format!("Interface '{}' is not currently available.", tab.interface_name);
             return;
         };
 
@@ -147,12 +220,17 @@ impl App {
 
         let (tx, rx) = mpsc::channel();
         tab_state.scan_results.clear();
-        tab_state.status = format!("Scanning {} in subnet {}...", iface.name, net);
+        tab_state.status = format!(
+            "Scanning {} in subnet {} (timeout {})...",
+            iface.name,
+            net,
+            humantime::format_duration(tab.scan_timeout)
+        );
         tab_state.scanning = true;
         tab_state.scan_rx = Some(rx);
 
         thread::spawn(move || {
-            scan_subnet(net, tx);
+            scan_subnet(net, tab.scan_timeout, tx);
         });
     }
 
@@ -168,11 +246,18 @@ impl App {
                             scanned,
                             alive,
                             elapsed,
+                            timed_out,
                         } => {
-                            tab_state.status = format!(
-                                "Scan complete: {alive} hosts up out of {scanned} in {:.2?}.",
-                                elapsed
-                            );
+                            let elapsed_text = humantime::format_duration(elapsed);
+                            if timed_out {
+                                tab_state.status = format!(
+                                    "Scan timed out after {elapsed_text}: {alive} hosts up out of {scanned} checked."
+                                );
+                            } else {
+                                tab_state.status = format!(
+                                    "Scan complete: {alive} hosts up out of {scanned} in {elapsed_text}."
+                                );
+                            }
                             finished = true;
                         }
                     }
@@ -190,15 +275,30 @@ impl App {
 fn main() -> Result<(), Box<dyn Error>> {
     let available_interfaces = get_available_ipv4_interfaces()?;
     let config = load_or_create_config(&available_interfaces)?;
-
-    let tabs = if config.interfaces.list.is_empty() {
-        available_interfaces
-            .iter()
-            .map(|iface| iface.name.clone())
-            .collect()
-    } else {
-        config.interfaces.list
-    };
+    let tabs: Vec<Tab> = available_interfaces
+        .iter()
+        .filter_map(|iface| {
+            let config = config
+                .interfaces
+                .list
+                .get(&iface.name)
+                .cloned()
+                .unwrap_or_default();
+            if !config.enabled {
+                return None;
+            }
+            let title = if config.label.trim().is_empty() {
+                iface.name.clone()
+            } else {
+                config.label
+            };
+            Some(Tab {
+                title,
+                interface_name: iface.name.clone(),
+                scan_timeout: config.scan_timeout,
+            })
+        })
+        .collect();
 
     run_tui(App::new(tabs, available_interfaces))
 }
@@ -232,13 +332,46 @@ fn load_or_create_config(interfaces: &[InterfaceNetwork]) -> Result<AppConfig, B
 
     if let Some(path) = xdg.find_config_file(CONFIG_FILE_NAME) {
         let raw = fs::read_to_string(path)?;
-        let config: AppConfig = toml::from_str(&raw)?;
+        let config: AppConfig = match toml::from_str(&raw) {
+            Ok(config) => config,
+            Err(_) => {
+                let legacy: LegacyAppConfig = toml::from_str(&raw)?;
+                let enabled_set: HashSet<&str> =
+                    legacy.interfaces.list.iter().map(String::as_str).collect();
+                let list = interfaces
+                    .iter()
+                    .map(|iface| {
+                        let cfg = InterfaceConfig {
+                            enabled: enabled_set.contains(iface.name.as_str()),
+                            label: iface.name.clone(),
+                            scan_timeout: default_scan_timeout(),
+                        };
+                        (iface.name.clone(), cfg)
+                    })
+                    .collect();
+                AppConfig {
+                    interfaces: InterfacesConfig { list },
+                }
+            }
+        };
         return Ok(config);
     }
 
     let config = AppConfig {
         interfaces: InterfacesConfig {
-            list: interfaces.iter().map(|iface| iface.name.clone()).collect(),
+            list: interfaces
+                .iter()
+                .map(|iface| {
+                    (
+                        iface.name.clone(),
+                        InterfaceConfig {
+                            enabled: true,
+                            label: iface.name.clone(),
+                            scan_timeout: default_scan_timeout(),
+                        },
+                    )
+                })
+                .collect(),
         },
     };
 
@@ -249,12 +382,17 @@ fn load_or_create_config(interfaces: &[InterfaceNetwork]) -> Result<AppConfig, B
     Ok(config)
 }
 
-fn scan_subnet(net: Ipv4Net, tx: Sender<ScanEvent>) {
+fn scan_subnet(net: Ipv4Net, scan_timeout: Duration, tx: Sender<ScanEvent>) {
     let start = Instant::now();
     let mut scanned = 0usize;
     let mut alive = 0usize;
+    let mut timed_out = false;
 
     for host in net.hosts() {
+        if start.elapsed() >= scan_timeout {
+            timed_out = true;
+            break;
+        }
         scanned += 1;
         if ping_host(host) {
             alive += 1;
@@ -266,6 +404,7 @@ fn scan_subnet(net: Ipv4Net, tx: Sender<ScanEvent>) {
         scanned,
         alive,
         elapsed: start.elapsed(),
+        timed_out,
     });
 }
 
@@ -335,7 +474,11 @@ fn draw_ui(frame: &mut Frame, app: &App) {
         ])
         .split(frame.area());
 
-    let tab_titles: Vec<Line> = app.tabs.iter().map(|name| Line::from(name.as_str())).collect();
+    let tab_titles: Vec<Line> = app
+        .tabs
+        .iter()
+        .map(|tab| Line::from(tab.title.as_str()))
+        .collect();
     let tabs = Tabs::new(tab_titles)
         .block(Block::default().borders(Borders::ALL).title("Interfaces"))
         .select(app.selected_tab.min(app.tabs.len().saturating_sub(1)))
