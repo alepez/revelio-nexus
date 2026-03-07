@@ -51,14 +51,18 @@ enum ScanEvent {
     },
 }
 
-struct App {
-    tabs: Vec<String>,
-    selected_tab: usize,
-    networks_by_name: HashMap<String, InterfaceNetwork>,
+struct TabState {
     scan_results: Vec<String>,
     status: String,
     scanning: bool,
     scan_rx: Option<Receiver<ScanEvent>>,
+}
+
+struct App {
+    tabs: Vec<String>,
+    selected_tab: usize,
+    networks_by_name: HashMap<String, InterfaceNetwork>,
+    tab_states: Vec<TabState>,
 }
 
 impl App {
@@ -68,25 +72,37 @@ impl App {
             networks_by_name.insert(iface.name.clone(), iface);
         }
 
-        let status = if tabs.is_empty() {
-            "No interfaces configured. Edit the config file and restart.".to_string()
-        } else {
-            "Select an interface tab and press Enter or s to scan.".to_string()
-        };
+        let tab_states = tabs
+            .iter()
+            .map(|tab_name| {
+                let status = if networks_by_name.contains_key(tab_name) {
+                    "Press Enter or s to scan this interface.".to_string()
+                } else {
+                    format!("Interface '{tab_name}' is not currently available.")
+                };
+                TabState {
+                    scan_results: Vec::new(),
+                    status,
+                    scanning: false,
+                    scan_rx: None,
+                }
+            })
+            .collect();
 
         Self {
             tabs,
             selected_tab: 0,
             networks_by_name,
-            scan_results: Vec::new(),
-            status,
-            scanning: false,
-            scan_rx: None,
+            tab_states,
         }
     }
 
     fn current_tab_name(&self) -> Option<&str> {
         self.tabs.get(self.selected_tab).map(String::as_str)
+    }
+
+    fn current_tab_state(&self) -> Option<&TabState> {
+        self.tab_states.get(self.selected_tab)
     }
 
     fn next_tab(&mut self) {
@@ -108,30 +124,32 @@ impl App {
     }
 
     fn start_scan(&mut self) {
-        if self.scanning {
-            return;
-        }
-
         let Some(tab_name) = self.current_tab_name().map(str::to_string) else {
-            self.status = "No interface selected.".to_string();
             return;
         };
 
+        let Some(tab_state) = self.tab_states.get_mut(self.selected_tab) else {
+            return;
+        };
+        if tab_state.scanning {
+            return;
+        }
+
         let Some(iface) = self.networks_by_name.get(&tab_name).cloned() else {
-            self.status = format!("Interface '{tab_name}' is not currently available.");
+            tab_state.status = format!("Interface '{tab_name}' is not currently available.");
             return;
         };
 
         let Ok(net) = Ipv4Net::with_netmask(iface.ip, iface.netmask) else {
-            self.status = format!("Could not compute subnet for '{}'.", iface.name);
+            tab_state.status = format!("Could not compute subnet for '{}'.", iface.name);
             return;
         };
 
         let (tx, rx) = mpsc::channel();
-        self.scan_results.clear();
-        self.status = format!("Scanning {} in subnet {}...", iface.name, net);
-        self.scanning = true;
-        self.scan_rx = Some(rx);
+        tab_state.scan_results.clear();
+        tab_state.status = format!("Scanning {} in subnet {}...", iface.name, net);
+        tab_state.scanning = true;
+        tab_state.scan_rx = Some(rx);
 
         thread::spawn(move || {
             scan_subnet(net, tx);
@@ -139,30 +157,32 @@ impl App {
     }
 
     fn process_scan_events(&mut self) {
-        let mut finished = false;
+        for tab_state in &mut self.tab_states {
+            let mut finished = false;
 
-        if let Some(rx) = &self.scan_rx {
-            while let Ok(evt) = rx.try_recv() {
-                match evt {
-                    ScanEvent::HostUp(host) => self.scan_results.push(host),
-                    ScanEvent::Done {
-                        scanned,
-                        alive,
-                        elapsed,
-                    } => {
-                        self.status = format!(
-                            "Scan complete: {alive} hosts up out of {scanned} in {:.2?}.",
-                            elapsed
-                        );
-                        finished = true;
+            if let Some(rx) = &tab_state.scan_rx {
+                while let Ok(evt) = rx.try_recv() {
+                    match evt {
+                        ScanEvent::HostUp(host) => tab_state.scan_results.push(host),
+                        ScanEvent::Done {
+                            scanned,
+                            alive,
+                            elapsed,
+                        } => {
+                            tab_state.status = format!(
+                                "Scan complete: {alive} hosts up out of {scanned} in {:.2?}.",
+                                elapsed
+                            );
+                            finished = true;
+                        }
                     }
                 }
             }
-        }
 
-        if finished {
-            self.scanning = false;
-            self.scan_rx = None;
+            if finished {
+                tab_state.scanning = false;
+                tab_state.scan_rx = None;
+            }
         }
     }
 }
@@ -323,13 +343,19 @@ fn draw_ui(frame: &mut Frame, app: &App) {
         .highlight_style(Style::default().fg(Color::Black).bg(Color::Cyan).bold());
     frame.render_widget(tabs, layout[0]);
 
-    let button_style = if app.scanning {
+    let active_tab_state = app.current_tab_state();
+    let is_scanning = active_tab_state.is_some_and(|state| state.scanning);
+    let button_style = if is_scanning {
         Style::default().fg(Color::Yellow)
     } else {
         Style::default().fg(Color::Green).bold()
     };
     let top_bar = Paragraph::new(Line::from(vec![Span::styled(
-        if app.scanning { "[ Scanning... ]" } else { "[ Scan ]" },
+        if is_scanning {
+            "[ Scanning... ]"
+        } else {
+            "[ Scan ]"
+        },
         button_style,
     )]))
     .block(Block::default().borders(Borders::ALL).title("Actions"));
@@ -340,25 +366,29 @@ fn draw_ui(frame: &mut Frame, app: &App) {
         .constraints([Constraint::Length(4), Constraint::Min(3)])
         .split(layout[2]);
 
+    let status_text = active_tab_state
+        .map(|state| state.status.as_str())
+        .unwrap_or("No interfaces configured. Edit the config file and restart.");
+
     let info_lines = if let Some(name) = app.current_tab_name() {
         if let Some(iface) = app.networks_by_name.get(name) {
             vec![
                 Line::from(format!("Interface: {}", iface.name)),
                 Line::from(format!("IPv4: {}  Netmask: {}", iface.ip, iface.netmask)),
-                Line::from(app.status.clone()),
+                Line::from(status_text),
             ]
         } else {
             vec![
                 Line::from(format!("Interface: {name}")),
                 Line::from("IPv4: not available"),
-                Line::from(app.status.clone()),
+                Line::from(status_text),
             ]
         }
     } else {
         vec![
             Line::from("Interface: none"),
             Line::from("IPv4: n/a"),
-            Line::from(app.status.clone()),
+            Line::from(status_text),
         ]
     };
 
@@ -367,11 +397,15 @@ fn draw_ui(frame: &mut Frame, app: &App) {
         .wrap(Wrap { trim: true });
     frame.render_widget(info, body_chunks[0]);
 
-    let hosts: Vec<ListItem> = app
-        .scan_results
-        .iter()
-        .map(|host| ListItem::new(host.as_str()))
-        .collect();
+    let hosts: Vec<ListItem> = active_tab_state
+        .map(|state| {
+            state
+                .scan_results
+                .iter()
+                .map(|host| ListItem::new(host.as_str()))
+                .collect()
+        })
+        .unwrap_or_default();
     let list = List::new(hosts).block(Block::default().borders(Borders::ALL).title("Hosts Up"));
     frame.render_widget(list, body_chunks[1]);
 
