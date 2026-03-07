@@ -776,7 +776,12 @@ fn draw_ui(frame: &mut Frame, app: &App) {
                     } else {
                         Cell::from(Span::styled("●", Style::default().fg(Color::Red)))
                     };
-                    let seen_ago = format_duration(
+                    let first_seen_ago = format_duration(
+                        now_system
+                            .duration_since(entry.first_seen_at)
+                            .unwrap_or(Duration::from_secs(0)),
+                    );
+                    let last_seen_ago = format_duration(
                         now_system
                             .duration_since(entry.last_seen_at)
                             .unwrap_or(Duration::from_secs(0)),
@@ -785,7 +790,8 @@ fn draw_ui(frame: &mut Frame, app: &App) {
                         ping_indicator,
                         Cell::from(entry.ip.as_str()),
                         Cell::from(entry.hostname.as_str()),
-                        Cell::from(seen_ago),
+                        Cell::from(first_seen_ago),
+                        Cell::from(last_seen_ago),
                     ])
                 })
                 .collect()
@@ -796,7 +802,8 @@ fn draw_ui(frame: &mut Frame, app: &App) {
         [
             Constraint::Length(2),
             Constraint::Length(16),
-            Constraint::Min(10),
+            Constraint::Min(8),
+            Constraint::Length(12),
             Constraint::Length(12),
         ],
     )
@@ -804,7 +811,8 @@ fn draw_ui(frame: &mut Frame, app: &App) {
         Cell::from(""),
         Cell::from("IP"),
         Cell::from("Hostname"),
-        Cell::from("Seen"),
+        Cell::from("First seen"),
+        Cell::from("Last seen"),
     ]))
     .column_spacing(1)
     .block(Block::default().borders(Borders::ALL).title("Hosts Up"));
