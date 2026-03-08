@@ -5,7 +5,7 @@ use std::io;
 use std::net::IpAddr;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
@@ -39,6 +39,48 @@ struct InterfaceNetwork {
 struct AppConfig {
     #[serde(default)]
     interfaces: BTreeMap<String, InterfaceConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scan: Option<ScanConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct ScanConfig {
+    #[serde(default)]
+    ports: ScanPorts,
+    /// Timeout for port scan (time-based). If unset, defaults to 10s + 2s per port (capped).
+    #[serde(default, with = "humantime_serde::option")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timeout: Option<Duration>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct ScanPorts {
+    /// Comma-separated port list, e.g. "80,22-30,8080"
+    #[serde(default)]
+    tcp: String,
+}
+
+/// Parse a comma-separated port string (e.g. "80,22-30,8080") into a sorted, deduplicated list.
+fn parse_ports_from_str(s: &str) -> Vec<u16> {
+    let mut out: Vec<u16> = Vec::new();
+    for part in s.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if let Some((a, b)) = part.split_once('-') {
+            if let (Ok(lo), Ok(hi)) = (a.trim().parse::<u16>(), b.trim().parse::<u16>()) {
+                for p in lo..=hi {
+                    out.push(p);
+                }
+            }
+        } else if let Ok(p) = part.parse::<u16>() {
+            out.push(p);
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -180,6 +222,14 @@ struct TabState {
     waiting_for_ping_reply: bool,
     last_ping_succeeded: Option<bool>,
     selected_host_index: Option<usize>,
+    port_scanning: bool,
+    port_scan_started_at: Option<Instant>,
+    port_scan_timeout: Option<Duration>,
+    port_scan_result: Option<String>,
+    /// When set, show a modal dialog with this result; cleared on Enter/Esc.
+    port_scan_dialog: Option<String>,
+    /// When set, show "enter ports" dialog; the String is the current input. Cleared on Enter/Esc.
+    port_scan_prompt: Option<String>,
 }
 
 struct App {
@@ -189,9 +239,12 @@ struct App {
     tab_states: Vec<TabState>,
     host_ping_tx: Sender<HostPingEvent>,
     host_ping_rx: Receiver<HostPingEvent>,
+    port_scan_tx: Sender<(usize, Result<String, String>)>,
+    port_scan_rx: Receiver<(usize, Result<String, String>)>,
     started_at: SystemTime,
     /// OUI database for MAC vendor lookup (Wireshark manuf). None if not loaded.
     oui_db: Option<OuiDatabase>,
+    scan_config: Option<ScanConfig>,
 }
 
 impl App {
@@ -200,6 +253,7 @@ impl App {
         available_networks: Vec<InterfaceNetwork>,
         interface_states: BTreeMap<String, InterfaceState>,
         oui_db: Option<OuiDatabase>,
+        scan_config: Option<ScanConfig>,
     ) -> Self {
         let mut networks_by_name = HashMap::new();
         for iface in available_networks {
@@ -207,6 +261,7 @@ impl App {
         }
 
         let (host_ping_tx, host_ping_rx) = mpsc::channel();
+        let (port_scan_tx, port_scan_rx) = mpsc::channel();
         let tab_states = tabs
             .iter()
             .map(|tab| {
@@ -248,6 +303,12 @@ impl App {
                     waiting_for_ping_reply: false,
                     last_ping_succeeded: None,
                     selected_host_index: None,
+                    port_scanning: false,
+                    port_scan_started_at: None,
+                    port_scan_timeout: None,
+                    port_scan_result: None,
+                    port_scan_dialog: None,
+                    port_scan_prompt: None,
                 }
             })
             .collect();
@@ -259,8 +320,11 @@ impl App {
             tab_states,
             host_ping_tx,
             host_ping_rx,
+            port_scan_tx,
+            port_scan_rx,
             started_at: SystemTime::now(),
             oui_db,
+            scan_config,
         }
     }
 
@@ -428,6 +492,108 @@ impl App {
                 tx,
             );
         });
+    }
+
+    fn start_port_scan(&mut self) {
+        let ports: Option<Vec<u16>> = {
+            let Some(tab_state) = self.tab_states.get_mut(self.selected_tab) else {
+                return;
+            };
+            let Some(_selected_idx) = tab_state.selected_host_index else {
+                tab_state.status = "Select a host (Up/Down), then press p to port scan.".to_string();
+                return;
+            };
+            if tab_state.scan_results.get(tab_state.selected_host_index.unwrap()).is_none() {
+                tab_state.status = "No host selected.".to_string();
+                return;
+            }
+        let ports: Vec<u16> = match self.scan_config.as_ref() {
+            Some(scan_config) => parse_ports_from_str(scan_config.ports.tcp.trim()),
+            None => Vec::new(),
+        };
+            if ports.is_empty() {
+                tab_state.port_scan_prompt = Some(String::new());
+                return;
+            }
+            Some(ports)
+        };
+        if let Some(ports) = ports {
+            self.run_port_scan_with_ports(ports);
+        }
+    }
+
+    /// Run port scan for the currently selected host with the given ports.
+    fn run_port_scan_with_ports(&mut self, ports: Vec<u16>) {
+        let Some(tab_state) = self.tab_states.get_mut(self.selected_tab) else {
+            return;
+        };
+        let Some(selected_idx) = tab_state.selected_host_index else {
+            return;
+        };
+        let Some(entry) = tab_state.scan_results.get(selected_idx) else {
+            return;
+        };
+        let addr: IpAddr = match entry.ip.parse() {
+            Ok(a) => a,
+            Err(_) => {
+                tab_state.status = "Port scan requires an IP address (selected host is not an IP).".to_string();
+                return;
+            }
+        };
+        if tab_state.port_scanning {
+            return;
+        }
+        let num_ports = ports.len();
+        let timeout = self
+            .scan_config
+            .as_ref()
+            .and_then(|c| c.timeout)
+            .unwrap_or_else(|| {
+                let base = Duration::from_secs(10);
+                let per_port = Duration::from_secs(2);
+                base.saturating_add(per_port.saturating_mul(num_ports as u32))
+                    .min(Duration::from_secs(300))
+            });
+
+        tab_state.port_scanning = true;
+        tab_state.port_scan_started_at = Some(Instant::now());
+        tab_state.port_scan_timeout = Some(timeout);
+        tab_state.port_scan_result = None;
+        tab_state.port_scan_dialog = None;
+        tab_state.status = format!("Port scanning {} ({} ports)...", entry.ip, num_ports);
+
+        let tab_index = self.selected_tab;
+        let tx = self.port_scan_tx.clone();
+        let ports_arg = ports
+            .iter()
+            .map(|p| p.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let addr_str = addr.to_string();
+        thread::spawn(move || {
+            let result = run_nmap_scan(&addr_str, &ports_arg, timeout);
+            let _ = tx.send((tab_index, result));
+        });
+    }
+
+    fn process_port_scan_events(&mut self) {
+        while let Ok((tab_index, result)) = self.port_scan_rx.try_recv() {
+            if let Some(tab_state) = self.tab_states.get_mut(tab_index) {
+                tab_state.port_scanning = false;
+                tab_state.port_scan_started_at = None;
+                tab_state.port_scan_timeout = None;
+                let text = match &result {
+                    Ok(s) => s.clone(),
+                    Err(e) => format!("Port scan failed: {}", e),
+                };
+                tab_state.port_scan_result = Some(text.clone());
+                tab_state.port_scan_dialog = Some(text);
+                tab_state.status = match &result {
+                    Ok(_) => "Port scan complete.".to_string(),
+                    Err(_) => "Port scan failed.".to_string(),
+                };
+            }
+        }
     }
 
     fn process_scan_events(&mut self) {
@@ -627,6 +793,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         available_interfaces,
         interface_states,
         oui_db,
+        config.scan,
     ))
 }
 
@@ -708,6 +875,7 @@ fn load_or_create_config(interfaces: &[InterfaceNetwork]) -> Result<AppConfig, B
                 )
             })
             .collect(),
+        scan: None,
     };
 
     let path = xdg.place_config_file(CONFIG_FILE_NAME)?;
@@ -756,6 +924,44 @@ fn interface_state_file_name(interface_name: &str) -> String {
         })
         .collect();
     format!("{sanitized}.toml")
+}
+
+/// Run `nmap -sT -p <ports> <addr>` (TCP connect scan, no root needed) with a timeout.
+/// Returns stdout on success, or an error string (including on timeout).
+fn run_nmap_scan(addr: &str, ports: &str, timeout: Duration) -> Result<String, String> {
+    let mut child = Command::new("nmap")
+        .args(["-sT", "-p", ports, addr])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let start = Instant::now();
+    let poll_interval = Duration::from_millis(100);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let mut out = String::new();
+                if let Some(mut pipe) = child.stdout.take() {
+                    let _ = io::Read::read_to_string(&mut pipe, &mut out);
+                }
+                let mut err = String::new();
+                if let Some(mut pipe) = child.stderr.take() {
+                    let _ = io::Read::read_to_string(&mut pipe, &mut err);
+                }
+                if status.success() {
+                    return Ok(out);
+                }
+                return Err(format!("{}{}", out, err).trim().to_string());
+            }
+            Ok(None) => {}
+            Err(e) => return Err(e.to_string()),
+        }
+        if start.elapsed() >= timeout {
+            let _ = child.kill();
+            return Err(format!("Port scan timed out after {}", format_duration(timeout)));
+        }
+        thread::sleep(poll_interval);
+    }
 }
 
 fn scan_subnet(
@@ -907,6 +1113,7 @@ fn run_event_loop(
 ) -> Result<(), Box<dyn Error>> {
     loop {
         app.process_scan_events();
+        app.process_port_scan_events();
         app.process_host_ping_events();
         app.schedule_host_repings();
         terminal.draw(|frame| draw_ui(frame, app))?;
@@ -914,6 +1121,57 @@ fn run_event_loop(
         if event::poll(Duration::from_millis(100))? {
             match event::read()? {
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
+                    let dialog_open = app
+                        .current_tab_state()
+                        .and_then(|s| s.port_scan_dialog.as_ref())
+                        .is_some();
+                    if dialog_open {
+                        if matches!(key.code, KeyCode::Enter | KeyCode::Esc) {
+                            if let Some(state) = app.current_tab_state_mut() {
+                                state.port_scan_dialog = None;
+                            }
+                        }
+                        continue;
+                    }
+                    let prompt_open = app
+                        .current_tab_state()
+                        .and_then(|s| s.port_scan_prompt.as_ref())
+                        .is_some();
+                    if prompt_open {
+                        let mut to_scan = None;
+                        if let Some(state) = app.current_tab_state_mut() {
+                            if let Some(ref mut input) = state.port_scan_prompt {
+                                match key.code {
+                                    KeyCode::Enter => {
+                                        let ports = parse_ports_from_str(input);
+                                        if !ports.is_empty() {
+                                            state.port_scan_prompt = None;
+                                            to_scan = Some(ports);
+                                        } else {
+                                            state.status =
+                                                "Enter at least one port (e.g. 22,80-90,443).".to_string();
+                                        }
+                                    }
+                                    KeyCode::Esc => {
+                                        state.port_scan_prompt = None;
+                                    }
+                                    KeyCode::Backspace => {
+                                        input.pop();
+                                    }
+                                    KeyCode::Char(c) => {
+                                        if c.is_ascii_digit() || c == ',' || c == '-' || c == ' ' {
+                                            input.push(c);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        if let Some(ports) = to_scan {
+                            app.run_port_scan_with_ports(ports);
+                        }
+                        continue;
+                    }
                     match key.code {
                         KeyCode::Char('q') => return Ok(()),
                         KeyCode::Esc => {
@@ -930,6 +1188,7 @@ fn run_event_loop(
                         KeyCode::Char('X') => app.clear_all_hosts(),
                         KeyCode::Up => app.select_prev_host(),
                         KeyCode::Down => app.select_next_host(),
+                        KeyCode::Char('p') | KeyCode::Char('P') => app.start_port_scan(),
                         _ => {}
                     }
                 }
@@ -970,6 +1229,7 @@ fn draw_ui(frame: &mut Frame, app: &mut App) {
     let active_tab_state = app.current_tab_state();
     let active_tab = app.current_tab();
     let is_scanning = active_tab_state.is_some_and(|state| state.scanning);
+    let port_scanning = active_tab_state.is_some_and(|state| state.port_scanning);
     if is_scanning {
         let (ratio, label) = if let (Some(state), Some(tab)) = (active_tab_state, active_tab) {
             if let Some(timeout) = tab.scan_timeout {
@@ -1017,19 +1277,63 @@ fn draw_ui(frame: &mut Frame, app: &mut App) {
             .ratio(ratio)
             .label(label);
         frame.render_widget(gauge, layout[1]);
+    } else if port_scanning {
+        let (ratio, label) = if let Some(state) = active_tab_state {
+            if let (Some(started_at), Some(timeout)) = (state.port_scan_started_at, state.port_scan_timeout) {
+                let elapsed = started_at.elapsed().min(timeout);
+                let total_secs = timeout.as_secs_f64();
+                let ratio = if total_secs == 0.0 {
+                    1.0
+                } else {
+                    (elapsed.as_secs_f64() / total_secs).clamp(0.0, 1.0)
+                };
+                (
+                    ratio,
+                    format!(
+                        "[ Port scanning... ] {} left",
+                        format_duration(timeout.saturating_sub(elapsed))
+                    ),
+                )
+            } else {
+                (0.0, "[ Port scanning... ]".to_string())
+            }
+        } else {
+            (0.0, "[ Port scanning... ]".to_string())
+        };
+        let gauge = Gauge::default()
+            .block(Block::default().borders(Borders::ALL).title("Actions"))
+            .gauge_style(Style::default().fg(Color::Yellow))
+            .ratio(ratio)
+            .label(label);
+        frame.render_widget(gauge, layout[1]);
     } else {
-        let top_bar = Paragraph::new(Line::from(vec![
+        let mut action_spans = vec![
             Span::raw(" s: Scan "),
             Span::raw("  "),
             Span::raw(" c: Clear down "),
             Span::raw("  "),
             Span::raw(" X: Clear all "),
-        ]))
-        .block(Block::default().borders(Borders::ALL).title("Actions"));
+        ];
+        if has_selection {
+            action_spans.push(Span::raw("  "));
+            action_spans.push(Span::raw(" p: Port scan "));
+        }
+        let top_bar = Paragraph::new(Line::from(action_spans))
+            .block(Block::default().borders(Borders::ALL).title("Actions"));
         frame.render_widget(top_bar, layout[1]);
     }
 
-    let body_constraints = if has_selection {
+    let show_port_scan = has_selection
+        && active_tab_state
+            .is_some_and(|s| s.port_scanning || s.port_scan_result.is_some());
+    let body_constraints = if show_port_scan {
+        vec![
+            Constraint::Length(4),
+            Constraint::Length(7),
+            Constraint::Length(12),
+            Constraint::Min(3),
+        ]
+    } else if has_selection {
         vec![
             Constraint::Length(4),
             Constraint::Length(7),
@@ -1097,8 +1401,31 @@ fn draw_ui(frame: &mut Frame, app: &mut App) {
     };
     frame.render_widget(ping_block, info_chunks[1]);
 
-    let table_chunk_index = if has_selection { 2 } else { 1 };
+    let table_chunk_index = if show_port_scan { 3 } else if has_selection { 2 } else { 1 };
     let table_area = body_chunks[table_chunk_index];
+
+    if show_port_scan {
+        let state = active_tab_state.unwrap();
+        let content = if state.port_scanning {
+            "Port scanning..."
+        } else if let Some(ref s) = state.port_scan_result {
+            s.as_str()
+        } else {
+            ""
+        };
+        let lines: Vec<Line> = content
+            .lines()
+            .map(|l| Line::from(l.to_string()))
+            .collect::<Vec<_>>();
+        let port_scan_para = Paragraph::new(if lines.is_empty() {
+            Text::from("—")
+        } else {
+            Text::from(lines)
+        })
+        .block(Block::default().borders(Borders::ALL).title("Port scan"))
+        .wrap(Wrap { trim: true });
+        frame.render_widget(port_scan_para, body_chunks[2]);
+    }
 
     if has_selection {
         if let (Some(state), Some(idx)) = (
@@ -1216,6 +1543,103 @@ fn draw_ui(frame: &mut Frame, app: &mut App) {
     )
     .style(Style::default().fg(Color::DarkGray));
     frame.render_widget(footer, layout[3]);
+
+    if let Some(input) = app
+        .current_tab_state()
+        .and_then(|s| s.port_scan_prompt.as_ref())
+    {
+        let area = frame.area();
+        frame.render_widget(
+            Block::default()
+                .style(Style::default().bg(Color::Black))
+                .borders(Borders::NONE),
+            area,
+        );
+        let width = 56;
+        let height = 5;
+        let inner = Rect {
+            x: area.x + (area.width.saturating_sub(width)) / 2,
+            y: area.y + (area.height.saturating_sub(height)) / 2,
+            width,
+            height,
+        };
+        let prompt_line = Line::from(format!("Ports to scan: {}▌", input));
+        let block = Paragraph::new(prompt_line)
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(" Enter ports ")
+                    .border_style(Style::default().fg(Color::Cyan))
+                    .style(Style::default().bg(Color::Black)),
+            )
+            .style(Style::default().bg(Color::Black));
+        frame.render_widget(block, inner);
+        let hint = Paragraph::new(Line::from(Span::styled(
+            " e.g. 22,80-90,443  Enter=run  Esc=cancel ",
+            Style::default().fg(Color::DarkGray),
+        )))
+        .style(Style::default().bg(Color::Black));
+        let hint_area = Rect {
+            x: inner.x,
+            y: inner.y + inner.height,
+            width: inner.width,
+            height: 1,
+        };
+        frame.render_widget(hint, hint_area);
+    }
+
+    if let Some(dialog_text) = app
+        .current_tab_state()
+        .and_then(|s| s.port_scan_dialog.as_ref())
+    {
+        let area = frame.area();
+        frame.render_widget(
+            Block::default()
+                .style(Style::default().bg(Color::Black))
+                .borders(Borders::NONE),
+            area,
+        );
+        let width = (area.width as f64 * 0.8).min(120.0) as u16;
+        let height = (area.height as f64 * 0.7).min(40.0) as u16;
+        let inner = Rect {
+            x: area.x + (area.width.saturating_sub(width)) / 2,
+            y: area.y + (area.height.saturating_sub(height)) / 2,
+            width,
+            height,
+        };
+        let lines: Vec<Line> = dialog_text
+            .lines()
+            .map(|l| Line::from(l.to_string()))
+            .collect::<Vec<_>>();
+        let content = if lines.is_empty() {
+            Text::from("—")
+        } else {
+            Text::from(lines)
+        };
+        let block = Paragraph::new(content)
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(" Port scan results ")
+                    .border_style(Style::default().fg(Color::Cyan))
+                    .style(Style::default().bg(Color::Black)),
+            )
+            .style(Style::default().bg(Color::Black))
+            .wrap(Wrap { trim: true });
+        frame.render_widget(block, inner);
+        let hint = Paragraph::new(Line::from(Span::styled(
+            " Enter or Esc to close ",
+            Style::default().fg(Color::DarkGray),
+        )))
+        .style(Style::default().bg(Color::Black));
+        let hint_area = Rect {
+            x: inner.x,
+            y: inner.y + inner.height,
+            width: inner.width,
+            height: 1,
+        };
+        frame.render_widget(hint, hint_area);
+    }
 }
 
 // use humantime, but only with seconds resolution
