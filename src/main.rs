@@ -1549,12 +1549,6 @@ fn draw_ui(frame: &mut Frame, app: &mut App) {
         .and_then(|s| s.port_scan_prompt.as_ref())
     {
         let area = frame.area();
-        frame.render_widget(
-            Block::default()
-                .style(Style::default().bg(Color::Black))
-                .borders(Borders::NONE),
-            area,
-        );
         let width = 56;
         let height = 5;
         let inner = Rect {
@@ -1563,6 +1557,14 @@ fn draw_ui(frame: &mut Frame, app: &mut App) {
             width,
             height,
         };
+        let hint_area = Rect {
+            x: inner.x,
+            y: inner.y + inner.height,
+            width: inner.width,
+            height: 1,
+        };
+        frame.render_widget(Clear, inner);
+        frame.render_widget(Clear, hint_area);
         let prompt_line = Line::from(format!("Ports to scan: {}▌", input));
         let block = Paragraph::new(prompt_line)
             .block(
@@ -1579,12 +1581,6 @@ fn draw_ui(frame: &mut Frame, app: &mut App) {
             Style::default().fg(Color::DarkGray),
         )))
         .style(Style::default().bg(Color::Black));
-        let hint_area = Rect {
-            x: inner.x,
-            y: inner.y + inner.height,
-            width: inner.width,
-            height: 1,
-        };
         frame.render_widget(hint, hint_area);
     }
 
@@ -1593,12 +1589,6 @@ fn draw_ui(frame: &mut Frame, app: &mut App) {
         .and_then(|s| s.port_scan_dialog.as_ref())
     {
         let area = frame.area();
-        frame.render_widget(
-            Block::default()
-                .style(Style::default().bg(Color::Black))
-                .borders(Borders::NONE),
-            area,
-        );
         let width = (area.width as f64 * 0.8).min(120.0) as u16;
         let height = (area.height as f64 * 0.7).min(40.0) as u16;
         let inner = Rect {
@@ -1607,6 +1597,14 @@ fn draw_ui(frame: &mut Frame, app: &mut App) {
             width,
             height,
         };
+        let hint_area = Rect {
+            x: inner.x,
+            y: inner.y + inner.height,
+            width: inner.width,
+            height: 1,
+        };
+        frame.render_widget(Clear, inner);
+        frame.render_widget(Clear, hint_area);
         let lines: Vec<Line> = dialog_text
             .lines()
             .map(|l| Line::from(l.to_string()))
@@ -1632,12 +1630,6 @@ fn draw_ui(frame: &mut Frame, app: &mut App) {
             Style::default().fg(Color::DarkGray),
         )))
         .style(Style::default().bg(Color::Black));
-        let hint_area = Rect {
-            x: inner.x,
-            y: inner.y + inner.height,
-            width: inner.width,
-            height: 1,
-        };
         frame.render_widget(hint, hint_area);
     }
 }
